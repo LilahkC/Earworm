@@ -33,6 +33,9 @@ function readConfig() {
   }
 }
 let CLIENT_ID = process.env.SPOTIFY_CLIENT_ID !== undefined ? process.env.SPOTIFY_CLIENT_ID : readConfig().spotifyClientId || '';
+// Fixed Spotify login page (docs/callback on GitHub Pages) that forwards to whichever address
+// this game has right now. SPOTIFY_RELAY overrides it; an empty value turns the relay off.
+const RELAY = (process.env.SPOTIFY_RELAY !== undefined ? process.env.SPOTIFY_RELAY : readConfig().spotifyRelay || '').trim();
 const SECURE = BASE_URL.startsWith('https://');
 const PUBLIC_DIR = path.join(APP_DIR, 'public');
 const LOGOUT_AFTER_LEAVING_MS = 2 * 60 * 1000;
@@ -154,8 +157,11 @@ app.get('/login', (req, res) => {
   // The host must use 127.0.0.1 (the address registered with Spotify), not "localhost".
   if (/^localhost(:\d+)?$/.test(req.headers.host || '')) return res.redirect(LOCAL_URL + req.originalUrl);
   const { verifier, challenge } = createPkce();
-  const state = uid(16);
-  const redirectUri = redirectFor(req);
+  // With the relay, Spotify always returns to the same registered page, which forwards to the
+  // game address carried in `state` (so a new tunnel link needs no change in the dashboard).
+  const gameOrigin = isHostRequest(req) ? LOCAL_URL : BASE_URL;
+  const state = RELAY ? `${uid(16)}~${Buffer.from(gameOrigin).toString('base64url')}` : uid(16);
+  const redirectUri = RELAY || redirectFor(req);
   req.session.oauth = { verifier, state, redirectUri, returnTo: safeReturn(req.query.return) };
   res.redirect(authorizeUrl({ clientId: CLIENT_ID, redirectUri, state, challenge }));
 });
@@ -211,7 +217,8 @@ app.get('/api/me', (req, res) => {
     host, // true on the computer running the game
     ...(host && {
       publicUrl: BASE_URL !== LOCAL_URL ? BASE_URL : null,
-      redirectUris: [...new Set([`${LOCAL_URL}/callback`, `${BASE_URL}/callback`])],
+      redirectUris: RELAY ? [RELAY] : [...new Set([`${LOCAL_URL}/callback`, `${BASE_URL}/callback`])],
+      relay: !!RELAY, // one fixed login address: nothing to change in the dashboard per launch
     }),
   });
 });

@@ -53,7 +53,11 @@ To use your own Spotify app instead, empty `spotifyClientId` in `config.json`. Y
 
 Friends who aren't on the list can still play with Deezer or copy-paste.
 
-The friends link changes on every launch. Add its `/callback` address in your Spotify app each time, if friends log in with Spotify. The launcher copies it to your clipboard. For a fixed link, deploy on Render (`render.yaml` is included).
+### One login address for every launch
+
+The friends link changes on every launch, but Spotify only sends people back to addresses registered in the dashboard. So every login goes through one fixed page, `docs/callback/index.html`, served by GitHub Pages at `https://lilahkc.github.io/Earworm/callback/` (`spotifyRelay` in `config.json`). The page sends each player back to the game they came from. Register that address once as a Redirect URI and never touch the dashboard again.
+
+How it works and what it allows: the game's address travels in the login's `state`. The relay page only forwards to Earworm-style addresses (`*.trycloudflare.com`, `*.onrender.com`, `127.0.0.1`), and the game finishes the login with a secret only it holds (PKCE). Because the relay page is public, someone could build their own tunnel and trick a player on your list into logging in through it. To turn the relay off, empty `spotifyRelay`; each address then has to be registered itself.
 
 ## Who hears what
 
@@ -80,6 +84,7 @@ npm start         # server only, http://127.0.0.1:3000
 | `lib/deezer.js` | 30-second clips, Deezer profiles/playlists, artist songs, public song-link look-up |
 | `lib/names.js` | Japanese artist names in English (MusicBrainz, kana romanization) |
 | `public/` | The game page (vanilla JS), visual effects, Spotify web player |
+| `docs/` | GitHub Pages: the fixed Spotify login relay (`docs/callback/`) |
 | `scripts/launch.js` | One-click host: dependencies, tunnel, server, browser (also the exe's entry point) |
 | `scripts/build-exe.js` | Builds `dist/Earworm.exe` (Node single executable with the game embedded) |
 | `lib/paths.js` | Where game files and settings live (project folder, or `%LOCALAPPDATA%\Earworm` for the exe) |

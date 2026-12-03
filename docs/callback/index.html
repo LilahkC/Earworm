@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Earworm · Spotify login</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #120d1a; color: #f6f0ff; font: 16px/1.5 system-ui, sans-serif; text-align: center; padding: 16px; }
+    b { color: #d4ff3a; }
+  </style>
+</head>
+<body>
+  <p id="msg">Back to the game…</p>
+  <script>
+    // Spotify login relay for Earworm.
+    // Spotify only sends people back to addresses registered in the app's dashboard, and each
+    // Earworm game has its own address (a new tunnel link at every launch). So every login is
+    // registered with this one fixed page, and the game's address travels in the OAuth `state`
+    // ("<random>~<base64url of the game's address>"). This page only forwards the browser back
+    // to that game, which finishes the login itself (PKCE: the code is useless without the
+    // secret the game kept). Only Earworm-style addresses are accepted.
+    function relayTarget(search) {
+      var q = new URLSearchParams(search);
+      var part = (q.get('state') || '').split('~')[1] || '';
+      var origin = '';
+      try {
+        origin = atob(part.replace(/-/g, '+').replace(/_/g, '/'));
+      } catch (e) {
+        return null;
+      }
+      var allowed =
+        /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(origin) || // Earworm launcher links
+        /^https:\/\/[a-z0-9-]+\.onrender\.com$/.test(origin) || // Render deploys
+        /^http:\/\/(127\.0\.0\.1|localhost):\d{2,5}$/.test(origin); // the host's own computer
+      return allowed ? origin + '/callback' + search : null;
+    }
+    var target = relayTarget(location.search);
+    if (target) location.replace(target);
+    else document.getElementById('msg').innerHTML = 'This login link isn’t from an <b>Earworm</b> game. Start the login again from the game.';
+  </script>
+</body>
+</html>

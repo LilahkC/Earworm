@@ -3,6 +3,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
+import fs from 'node:fs';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { io as connect } from 'socket.io-client';
@@ -10,7 +12,7 @@ import { blend, pickBalanced } from '../lib/blend.js';
 import { normalizeSpotifyTrack, trackKey, cleanTitle, extractTrackIds, shuffle } from '../lib/util.js';
 import { SpotifyClient } from '../lib/spotify.js';
 import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly } from '../lib/deezer.js';
-import { Room, makeChoices } from '../lib/room.js';
+import { Room, makeChoices, COUNTDOWN_MS } from '../lib/room.js';
 import { isJapanese, romanizeKana, toEnglish } from '../lib/names.js';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -642,6 +644,27 @@ await test('host removes a player mid-game: their upcoming rounds are dropped', 
   room.destroy();
 });
 
+await test('everyone sees who clicked first, in order, but not what they picked', async () => {
+  const { room } = threePlayerRoom(false);
+  await room.start('me');
+  await sleep(COUNTDOWN_MS + 100);
+  assert.equal(room.game.phase, 'question');
+  const choices = room.game.rounds[0].choices;
+  room.answer('b', choices[0].id);
+  await sleep(30);
+  room.answer('me', choices[1].id);
+  const live = room.view('a').players;
+  const rank = Object.fromEntries(live.map((p) => [p.id, p.answerRank]));
+  assert.deepEqual(rank, { me: 2, a: null, b: 1 });
+  assert.ok(live.find((p) => p.id === 'me').answerMs >= live.find((p) => p.id === 'b').answerMs);
+  assert.ok(room.view('a').game.choices.every((c) => !('pickedBy' in c)), 'picks stay hidden during the song');
+  room.answer('a', choices[2].id); // last one: reveal
+  const v = room.view('me');
+  assert.equal(v.game.phase, 'reveal');
+  assert.deepEqual(v.players.map((p) => [p.id, p.answerRank]).sort(), [['a', 3], ['b', 1], ['me', 2]]);
+  room.destroy();
+});
+
 await test('a player without Spotify cannot claim full-song playback', () => {
   const room = new Room('AUD2', { emit: () => {}, spotifyFor: () => null });
   room.join({ id: 'g', name: 'Guest', spotify: false }, 'g');
@@ -753,7 +776,7 @@ const PORT2 = 3098;
 const PUBLIC = 'https://example-tunnel.trycloudflare.com';
 const server2 = spawn(process.execPath, ['server.js'], {
   cwd: root,
-  env: { ...process.env, PORT: String(PORT2), BASE_URL: PUBLIC, SPOTIFY_CLIENT_ID: '0123456789abcdef0123456789abcdef', EARWORM_FAST_TIMERS: '1' },
+  env: { ...process.env, PORT: String(PORT2), BASE_URL: PUBLIC, SPOTIFY_CLIENT_ID: '0123456789abcdef0123456789abcdef', SPOTIFY_RELAY: '', EARWORM_FAST_TIMERS: '1' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 let log2 = '';
@@ -872,6 +895,85 @@ await test('guests join without Spotify and paste their songs', async () => {
 });
 
 server2.kill();
+
+// ---------------------------------------------------------------- Spotify login relay
+
+console.log('Spotify login relay (one fixed address in the dashboard)');
+
+// The relay page's own script, run with a fake browser.
+const relayHtml = fs.readFileSync(path.join(root, 'docs', 'callback', 'index.html'), 'utf8');
+const relayScript = relayHtml.match(/<script>([\s\S]*?)<\/script>/)[1];
+function runRelay(search) {
+  const out = { replaced: null, message: null };
+  vm.runInNewContext(relayScript, {
+    URLSearchParams,
+    atob,
+    location: { search, replace: (u) => (out.replaced = u) },
+    document: { getElementById: () => ({ set innerHTML(v) { out.message = v; } }) },
+  });
+  return out;
+}
+const st = (origin) => `abc~${Buffer.from(origin).toString('base64url')}`;
+
+await test('relay page forwards to Earworm addresses only', () => {
+  const ok = runRelay(`?code=C0DE&state=${st('https://word-word-word.trycloudflare.com')}`);
+  assert.equal(ok.replaced, `https://word-word-word.trycloudflare.com/callback?code=C0DE&state=${st('https://word-word-word.trycloudflare.com')}`);
+  assert.ok(runRelay(`?code=x&state=${st('http://127.0.0.1:3000')}`).replaced.startsWith('http://127.0.0.1:3000/callback?'));
+  assert.ok(runRelay(`?code=x&state=${st('https://earworm-x.onrender.com')}`).replaced);
+  for (const bad of ['https://evil.example.com', 'https://trycloudflare.com.evil.io', 'javascript:alert(1)', 'http://10.0.0.5:3000']) {
+    const r = runRelay(`?code=x&state=${st(bad)}`);
+    assert.equal(r.replaced, null, bad);
+    assert.match(r.message, /isn’t from an/);
+  }
+  assert.equal(runRelay('?code=x&state=nonsense').replaced, null);
+});
+
+const PORT3 = 3097;
+const RELAY = 'https://relay.example/Earworm/callback/';
+const server3 = spawn(process.execPath, ['server.js'], {
+  cwd: root,
+  env: { ...process.env, PORT: String(PORT3), BASE_URL: PUBLIC, SPOTIFY_CLIENT_ID: '0123456789abcdef0123456789abcdef', SPOTIFY_RELAY: RELAY, EARWORM_FAST_TIMERS: '1' },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+let log3 = '';
+server3.stdout.on('data', (d) => (log3 += d));
+for (let i = 0; i < 50 && !log3.includes('running'); i++) await sleep(100);
+const raw3 = (pathname, headers = {}) =>
+  new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: PORT3, path: pathname, headers }, (res) => {
+      res.resume();
+      resolve({ status: res.statusCode, headers: res.headers });
+    }).on('error', reject);
+  });
+
+await test('everyone logs in through the one relay address, carrying their game address', async () => {
+  const host = await raw3('/login', { host: `127.0.0.1:${PORT3}` });
+  const hu = new URL(host.headers.location);
+  assert.equal(hu.searchParams.get('redirect_uri'), RELAY);
+  assert.equal(Buffer.from(hu.searchParams.get('state').split('~')[1], 'base64url').toString(), `http://127.0.0.1:${PORT3}`);
+  const friend = await raw3('/login', asFriend);
+  const fu = new URL(friend.headers.location);
+  assert.equal(fu.searchParams.get('redirect_uri'), RELAY);
+  assert.equal(Buffer.from(fu.searchParams.get('state').split('~')[1], 'base64url').toString(), PUBLIC);
+  const me = JSON.parse(await (await fetch(`http://127.0.0.1:${PORT3}/api/me`)).text());
+  assert.deepEqual(me.redirectUris, [RELAY]);
+  assert.equal(me.relay, true);
+});
+
+await test('full chain: Spotify → relay page → back to the game, which accepts the login', async () => {
+  const start = await raw3('/login', asFriend);
+  const cookie = [].concat(start.headers['set-cookie'])[0].split(';')[0];
+  const state = new URL(start.headers.location).searchParams.get('state');
+  // Spotify sends the browser to the relay page; the relay page sends it back to the game.
+  const target = runRelay(`?code=FAKE_CODE&state=${encodeURIComponent(state)}`).replaced;
+  assert.ok(target.startsWith(`${PUBLIC}/callback?`));
+  const back = await raw3(new URL(target).pathname + new URL(target).search, { ...asFriend, cookie });
+  const error = new URL(back.headers.location, PUBLIC).searchParams.get('spotify_error') || '';
+  assert.ok(!/expired/i.test(error), 'state accepted');
+  assert.match(error, /Spotify login failed/, 'the fake code reached the real token exchange');
+});
+
+server3.kill();
 console.log(failures ? `\n${failures} test(s) failed` : '\nall tests passed');
 if (failures) console.log(serverLog);
 process.exit(failures ? 1 : 0);

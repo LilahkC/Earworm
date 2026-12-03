@@ -53,6 +53,15 @@ function ensureDeps() {
   }
 }
 
+function relayConfigured() {
+  if (process.env.SPOTIFY_RELAY !== undefined) return !!process.env.SPOTIFY_RELAY;
+  try {
+    return !!JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'config.json'), 'utf8')).spotifyRelay;
+  } catch {
+    return false;
+  }
+}
+
 function clientIdConfigured() {
   if (process.env.SPOTIFY_CLIENT_ID !== undefined) return !!process.env.SPOTIFY_CLIENT_ID;
   try {
@@ -202,6 +211,8 @@ else say('    Only this computer can open it (run without --local to invite frie
 say('');
 if (!clientIdConfigured()) {
   say('  Spotify isn’t connected yet: your browser shows a one-time setup page.');
+} else if (shared && relayConfigured()) {
+  say('  Spotify login works for everyone through the fixed login page: nothing to change in the dashboard.');
 } else if (shared) {
   say(bold('  For friends to log in with Spotify,') + ' this launch’s Redirect URI must be in your Spotify app');
   say(`  (developer.spotify.com/dashboard → your app → Settings):  ${bold(redirect)}${copy(redirect) ? '   (copied)' : ''}`);

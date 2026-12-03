@@ -73,6 +73,24 @@ function isNew(scope, id) {
   return true;
 }
 
+/** At the reveal: who clicked first (right or wrong), and the fastest right answer if that's someone else. */
+function firstLine(players, results) {
+  const order = byAnswerOrder(players);
+  if (!order.length) return '<div class="first-line small muted">Nobody answered this one.</div>';
+  const first = order[0];
+  const right = results[first.id]?.correct;
+  const fastestRight = order.find((p) => results[p.id]?.correct);
+  return `<div class="first-line">
+    <span class="first-chip ${right ? 'ok' : 'no'}">⚡ First: <b>${esc(first.name)}</b> ${secs(first.answerMs)} ${right ? '✓' : '✗'}</span>
+    ${!right && fastestRight ? `<span class="first-chip ok">Fastest right answer: <b>${esc(fastestRight.name)}</b> ${secs(fastestRight.answerMs)}</span>` : ''}
+  </div>`;
+}
+
+const ordinal = (n) => (n === 1 ? '1st' : n === 2 ? '2nd' : n === 3 ? '3rd' : `${n}th`);
+const secs = (ms) => `${(Math.max(0, ms || 0) / 1000).toFixed(1)} s`;
+/** Players who answered this song, in the order they clicked. */
+const byAnswerOrder = (players) => players.filter((p) => p.answerRank).sort((a, b) => a.answerRank - b.answerRank);
+
 /** Host only: remove a player (and all their songs) from the room. */
 const kickButton = (p) =>
   isHost() && p.id !== S.room.you
@@ -227,7 +245,7 @@ function spotifyBox(sp, configured) {
 /** Host only: the friends' link changes each launch, so its Spotify redirect must be added each time. */
 function hostBanner() {
   const me = S.me;
-  if (!me?.host || !me.publicUrl || !me.spotifyConfigured) return '';
+  if (!me?.host || !me.publicUrl || !me.spotifyConfigured || me.relay) return ''; // with the relay, nothing to do per launch
   const uri = `${me.publicUrl}/callback`;
   return `<div class="notice info host-banner">
     <div><b>Friends join at</b> <code>${esc(me.publicUrl)}</code> <button class="btn btn-small" data-action="copy" data-text="${esc(`${me.publicUrl}/r/${S.room?.code || ''}`)}">Copy invite</button></div>
@@ -495,7 +513,9 @@ function ranking(players, { counting = false, showAnswered = false } = {}) {
     <li class="rank ${p.id === S.room.you ? 'me' : ''} ${i === 0 && p.score > 0 ? 'lead' : ''}" data-id="${esc(p.id)}" style="${p.connected ? '' : 'opacity:.45'}">
       <span class="pos">${i === 0 && p.score > 0 ? '👑' : i + 1}</span>${avatar(p, 'sm')}
       <span class="nm">${esc(p.name)}
-        <span class="st">${showAnswered ? (p.answered ? '<b class="ok">✓ answered</b>' : 'listening…') : p.streak > 1 ? `🔥 ${p.streak} in a row` : ''}</span>
+        <span class="st">${showAnswered
+          ? p.answered ? `<b class="ok">${p.answerRank === 1 ? '⚡ 1st' : `✓ ${ordinal(p.answerRank)}`}</b> · ${secs(p.answerMs)}` : 'listening…'
+          : p.streak > 1 ? `🔥 ${p.streak} in a row` : ''}</span>
       </span>
       <span style="text-align:right">
         <span class="pts" ${counting && p.lastPoints ? `data-count-from="${p.score - p.lastPoints}" data-count-to="${p.score}"` : ''}>${fmt(counting ? p.score - p.lastPoints : p.score)}</span>
@@ -547,13 +567,19 @@ function viewGame(fresh) {
     text = `<div class="label">${reveal.shared ? '🤝 In common between' : 'From the library of'}</div>
       <div class="from">${owners}</div>
       <h2 class="reveal-title">${esc(t.title)}</h2>
-      <div class="muted">${esc(t.artists.join(', '))}${t.album ? ` · <span class="small">${esc(t.album)}</span>` : ''}</div>`;
+      <div class="muted">${esc(t.artists.join(', '))}${t.album ? ` · <span class="small">${esc(t.album)}</span>` : ''}</div>
+      ${firstLine(r.players, reveal.results)}`;
   } else {
-    const answered = r.players.filter((p) => p.answered);
+    // In the order they clicked: who buzzed first, and how fast (not what they picked).
+    const answered = byAnswerOrder(r.players);
     text = `<div class="label">Song ${g.index + 1} of ${g.total}</div>
       <h2>${mine ? 'Locked in. Waiting for the others…' : 'What’s playing?'}</h2>
-      <div class="answered-row" aria-hidden="true">${answered.map((p) => `<span class="${isNew(`a${roundKey}`, p.id) ? 'pop' : ''}">${avatar(p, 'sm')}</span>`).join('')}
-        ${answered.length ? `<span class="small muted">${answered.length}/${r.players.filter((p) => p.connected).length} answered</span>` : ''}</div>`;
+      <ol class="answered-row" aria-label="Answered, in order">${answered.map((p) => `
+        <li class="buzz ${p.answerRank === 1 ? 'first' : ''} ${isNew(`a${roundKey}`, p.id) ? 'pop' : ''}" title="${esc(p.name)}: ${ordinal(p.answerRank)} in ${secs(p.answerMs)}">
+          <span class="rank-no">${p.answerRank === 1 ? '⚡' : ordinal(p.answerRank)}</span>${avatar(p, 'sm')}<span class="buzz-name">${esc(p.name)}</span><span class="buzz-time">${secs(p.answerMs)}</span>
+        </li>`).join('')}
+      </ol>
+      ${answered.length ? `<div class="small muted" style="margin-top:6px">${answered.length}/${r.players.filter((p) => p.connected).length} answered</div>` : ''}`;
   }
 
   const pop = reveal
@@ -575,7 +601,7 @@ function viewGame(fresh) {
       <span class="letter" aria-hidden="true">${c.id.toUpperCase()}</span>
       <span class="ct">${esc(c.title)}</span>
       <span class="ca">${esc(c.artist)}</span>
-      ${reveal ? `<span class="pickers">${pickers.map((p) => avatar(p, 'sm')).join('')}</span>` : ''}
+      ${reveal ? `<span class="pickers">${pickers.map((p) => `<span class="picker" title="${esc(p.name)}: ${ordinal(p.answerRank)}, ${secs(p.answerMs)}">${avatar(p, 'sm')}<small>${p.answerRank === 1 ? '⚡' : ''}${secs(p.answerMs)}</small></span>`).join('')}</span>` : ''}
     </button>`;
   }).join('');
 
@@ -768,7 +794,9 @@ function announceChanges(prev, st) {
       const res = g.reveal.results[st.you];
       const c = g.choices.find((x) => x.correct);
       const me = st.players.find((p) => p.id === st.you);
-      announce(`${res?.correct ? `Correct, plus ${res.points} points.` : res ? 'Wrong.' : 'Time’s up.'} It was ${c.title} by ${c.artist}. You have ${me?.score ?? 0} points.`);
+      const first = byAnswerOrder(st.players)[0];
+      const firstText = first ? ` ${first.id === st.you ? 'You were' : `${first.name} was`} first to answer.` : '';
+      announce(`${res?.correct ? `Correct, plus ${res.points} points.` : res ? 'Wrong.' : 'Time’s up.'} It was ${c.title} by ${c.artist}.${firstText} You have ${me?.score ?? 0} points.`);
     }
   }
   if (st.state === 'final' && prev?.state !== 'final') {
