@@ -1,0 +1,68 @@
+# Earworm
+
+A multiplayer guess-the-song game. Everyone brings their music (Spotify, Deezer or copy-paste), the game blends it, and you race to name each song.
+
+- **Live rooms:** create a room, send the invite link, and everyone hears the same song at the same time.
+- **Your music:**
+  - **Spotify:** log in and pick playlists or Liked Songs. Premium on a computer plays the **full song**.
+  - **Deezer:** paste your profile link to add your Loved tracks and playlists. No login needed.
+  - **Copy-paste:** in the Spotify app on a computer, open a list, press Ctrl+A then Ctrl+C, and paste. No login needed.
+- **Fair blend:** every player gets the same number of rounds (10 rounds, 2 players → 5 each), drawn at random and mixed.
+- **Tricky choices:** the wrong answers come from the same album or artist.
+
+## Play (Windows)
+
+1. Install **Node.js** (LTS) from <https://nodejs.org>.
+2. Download this repository (green **Code** button → **Download ZIP**, then unzip it, or `git clone`).
+3. Double-click **`Start Earworm.cmd`**.
+
+The first launch installs what the game needs and downloads Cloudflare's free tunnel tool. That takes a minute.
+
+The window then shows two links:
+
+- **You play here:** `http://127.0.0.1:3000` (it opens in your browser).
+- **Friends join here:** a public `https://….trycloudflare.com` link. In a room, **Copy invite link** gives the right one.
+
+Keep the window open while you play. Close it, or press Ctrl+C, to stop.
+
+macOS / Linux: run `./start.sh`. Add `--local` to play only on this computer.
+
+## Spotify setup (once per computer)
+
+Spotify only allows "Log in with Spotify" for a registered app. The first time, your browser shows a setup page that walks you through it:
+
+1. Create an app at <https://developer.spotify.com/dashboard>, and tick **Web API** and **Web Playback SDK**.
+2. Add the **Redirect URIs** the page shows.
+3. Add your friends' Spotify emails under **User Management**. Spotify allows only 5 users in this mode.
+4. Paste the **Client ID**.
+
+The Client ID is saved in `.env`, which is never committed to git, so you do this again on each new computer. Friends who aren't on your list can still play with Deezer or copy-paste.
+
+The friends link changes on every launch. Add its `/callback` address in your Spotify app each time, if friends log in with Spotify. The launcher copies it to your clipboard. For a fixed link, deploy on Render (`render.yaml` is included).
+
+## Who hears what
+
+| Player | Hears |
+| --- | --- |
+| Spotify Premium, computer browser | the full song |
+| Phone, no Premium, Deezer, copy-paste | a 30-second clip |
+
+## Develop
+
+```bash
+npm install
+npm test          # unit tests + full multiplayer games over real sockets (needs internet)
+npm run host      # same as Start Earworm.cmd
+npm start         # server only, http://127.0.0.1:3000
+```
+
+| File | What it does |
+| --- | --- |
+| `server.js` | Express + Socket.IO, sessions, Spotify login, host-only setup |
+| `lib/room.js` | Room state machine, reading everyone's music, rounds, scoring, removing players |
+| `lib/blend.js` | Equal share of rounds per player, random and mixed |
+| `lib/spotify.js` | Spotify login (PKCE), playlists / liked songs sampling, pasted-song look-up |
+| `lib/deezer.js` | 30-second clips, Deezer profiles/playlists, artist songs, public song-link look-up |
+| `lib/names.js` | Japanese artist names in English (MusicBrainz, kana romanization) |
+| `public/` | The game page (vanilla JS), visual effects, Spotify web player |
+| `scripts/launch.js` | One-click host: dependencies, tunnel, server, browser |

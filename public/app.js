@@ -1,0 +1,1350 @@
+/* global io */
+// Earworm client: renders whatever `room:state` the server sends, plus the home screen.
+import { Turntable, Ambient, PALETTE, confetti, countUp, coverColor, coverWall, flip } from './fx.js';
+
+const $app = document.getElementById('app');
+const $toast = document.getElementById('toast');
+const $soundPrompt = document.getElementById('sound-prompt');
+const socket = io({ autoConnect: false });
+
+const S = {
+  me: null, // { playerId, name, spotify, spotifyConfigured }
+  room: null, // latest room:state
+  library: null, // { likedTotal, playlists }
+  libraryState: 'idle', // idle | loading | ready | error
+  filter: '',
+  offset: 0, // serverNow - clientNow
+  joinError: null,
+  pendingCode: null,
+  covers: [], // chart covers for the home wall and the Top Charts tile
+  accent: PALETTE[0], // color of the current round (from the album cover once revealed)
+  viewKey: null,
+  seen: new Set(), // ids already shown (players, answers), to animate only newcomers
+};
+
+const ROUND_OPTIONS = [5, 10, 15, 20];
+const TIME_OPTIONS = [10, 15, 20, 30];
+const COLORS = ['#d4ff3a', '#ff5d73', '#5ce1e6', '#ffb347', '#b18cff', '#7dffa1', '#ff8fd8', '#ffe45c'];
+const CHART_COLOR = '#8c7fa3';
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } },
+};
+
+let volume = store.get('volume', 0.8);
+const turntable = new Turntable();
+const ambient = new Ambient();
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const now = () => Date.now() + S.offset;
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+const fmt = (n) => Number(n || 0).toLocaleString();
+// Keeps looping CSS animations continuous across re-renders.
+const phaseDelay = (periodMs, extra = 0) => `animation-delay:-${((Date.now() % periodMs) / 1000 + extra).toFixed(2)}s`;
+
+function toast(msg, ms = 2800) {
+  $toast.textContent = msg;
+  $toast.classList.add('show');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => $toast.classList.remove('show'), ms);
+}
+
+function colorOf(id) {
+  if (id === 'charts') return CHART_COLOR;
+  const i = S.room ? S.room.players.findIndex((p) => p.id === id) : -1;
+  if (i >= 0) return COLORS[i % COLORS.length];
+  let h = 0;
+  for (const c of String(id)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return COLORS[h % COLORS.length];
+}
+
+function avatar(p, cls = '') {
+  const ring = `--ring:${colorOf(p.id)}`;
+  if (p.avatar) return `<img class="avatar ${cls}" style="${ring}" src="${esc(p.avatar)}" alt="" referrerpolicy="no-referrer">`;
+  return `<span class="avatar ${cls}" style="${ring};background:${colorOf(p.id)}" aria-hidden="true">${esc((p.name || '?').trim()[0]?.toUpperCase() || '?')}</span>`;
+}
+
+/** true the first time an id is rendered in a given scope (used for pop-in animations) */
+function isNew(scope, id) {
+  const k = `${scope}:${id}`;
+  if (S.seen.has(k)) return false;
+  S.seen.add(k);
+  return true;
+}
+
+/** Host only: remove a player (and all their songs) from the room. */
+const kickButton = (p) =>
+  isHost() && p.id !== S.room.you
+    ? `<button class="kick" data-action="kick" data-id="${esc(p.id)}" data-name="${esc(p.name)}" title="Remove ${esc(p.name)} and their songs" aria-label="Remove ${esc(p.name)} and their songs">✕</button>`
+    : '';
+
+const myPlayer = () => S.room?.players.find((p) => p.id === S.room.you);
+const isHost = () => S.room && S.room.hostId === S.room.you;
+const logo = () => `<a class="logo" href="/" data-action="home"><span class="logo-disc" aria-hidden="true"></span>Earworm</a>`;
+
+function sourceSummary(p) {
+  const own = [];
+  if (p.pasted?.count) own.push(plural(p.pasted.count, 'pasted song'));
+  if (p.deezer?.picks?.length) own.push(`${plural(p.deezer.picks.length, 'Deezer list')}`);
+  if (!p.spotify) return own.length ? `Guest · ${own.join(' + ')} · ~${fmt(p.estimate)} songs` : 'Guest · no songs added yet';
+  const parts = own;
+  if (p.sources.liked) parts.push('Liked Songs');
+  if (p.sources.playlists.length) parts.push(plural(p.sources.playlists.length, 'playlist'));
+  if (!parts.length) return 'Spotify linked · nothing picked yet';
+  return `${parts.join(' + ')} · ~${fmt(p.estimate)} songs`;
+}
+
+// ---------------------------------------------------------------- views
+
+const loginHref = () => `/login?return=${encodeURIComponent(S.pendingCode ? `/r/${S.pendingCode}` : location.pathname)}`;
+
+function homeCard() {
+  const me = S.me;
+  if (!me?.spotifyConfigured && me?.host && !S.skipSetup) return viewSetup();
+  if (me?.spotifyConfigured && !me.spotify) return viewLogin();
+  return viewPlay();
+}
+
+/** Spotify login gate: shown on every visit, nothing is remembered between visits. */
+function viewLogin() {
+  const code = S.pendingCode;
+  return `<section class="card join-card glass">
+    <div class="tt-slot tt-home" data-turntable></div>
+    <div style="text-align:center">
+      <h2 style="font-size:1.6rem">${code ? `Join room ${esc(code)}` : 'Let’s play'}</h2>
+      <p class="muted small" style="margin:8px 0 0">Log in with Spotify to bring your playlists and liked songs. You log in each time you come, and nothing is remembered once you leave.</p>
+    </div>
+    <a class="btn btn-spotify btn-big" href="${loginHref()}">${spotifyIcon()} Log in with Spotify</a>
+    ${S.joinError ? `<div class="notice">${esc(S.joinError)}</div>` : ''}
+    <div class="or">or play without Spotify</div>
+    <input class="input" id="name" maxlength="20" autocomplete="off" placeholder="Your name" aria-label="Your name" value="${esc(S.me?.name || '')}">
+    ${code
+      ? `<button class="btn" data-action="join" data-code="${esc(code)}">Join room ${esc(code)} as a guest</button>`
+      : `<div class="join-row">
+          <input class="input input-code" id="code" maxlength="4" placeholder="CODE" autocomplete="off" spellcheck="false" aria-label="Room code">
+          <button class="btn" data-action="join">Join</button>
+        </div>
+        <button class="btn btn-ghost btn-small" data-action="create">Create a room as a guest</button>`}
+    <p class="small muted" style="margin:0;text-align:center">Guests add music from Deezer, or by copy-paste from Spotify, once in the room.</p>
+  </section>`;
+}
+
+const spotifyIcon = () => `<svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24"><circle cx="12" cy="12" r="12" fill="#06190d"/><path d="M6.5 9.3c3.8-1.1 8.2-.8 11.3 1M7.2 12.4c3.2-.9 6.6-.6 9.3.9M7.8 15.3c2.6-.7 5.2-.5 7.4.7" stroke="#1ed760" stroke-width="1.6" stroke-linecap="round" fill="none"/></svg>`;
+
+/** One-time setup, only on the computer running the game. */
+function viewSetup() {
+  const me = S.me;
+  const uris = me.redirectUris || [];
+  return `<section class="card join-card glass setup">
+    <div>
+      <div class="label">One-time setup · only you see this</div>
+      <h2 style="font-size:1.5rem;margin-top:6px">Connect the game to Spotify</h2>
+      <p class="muted small" style="margin:6px 0 0">Spotify only lets registered apps show “Log in with Spotify”. Register this game once (2 minutes). Your friends never do this.</p>
+    </div>
+    <ol class="steps">
+      <li>Open the <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify developer dashboard</a> and click <b>Create app</b>. Any name works.</li>
+      <li>Under <b>Redirect URIs</b>, add ${uris.length > 1 ? 'both of these' : 'this'}:
+        ${uris.map((u) => `<span class="uri"><code>${esc(u)}</code><button class="btn btn-small" data-action="copy" data-text="${esc(u)}">Copy</button></span>`).join('')}</li>
+      <li>Tick <b>Web API</b> and <b>Web Playback SDK</b>, then save.</li>
+      <li>In the app’s <b>User Management</b>, add each friend’s Spotify email.</li>
+      <li>Copy the app’s <b>Client ID</b> here:</li>
+    </ol>
+    <div class="join-row">
+      <input class="input" id="client-id" maxlength="32" placeholder="Client ID" autocomplete="off" spellcheck="false" aria-label="Spotify Client ID">
+      <button class="btn btn-primary" data-action="save-setup">Save</button>
+    </div>
+    ${S.setupError ? `<div class="notice">${esc(S.setupError)}</div>` : ''}
+    <button class="btn btn-ghost btn-small" data-action="skip-setup">Skip for now and play the Top Charts</button>
+  </section>`;
+}
+
+function viewHome() {
+  return `
+  <div class="topbar">${logo()}</div>
+  <div class="home">
+    ${heroHtml()}
+    ${homeCard()}
+  </div>`;
+}
+
+function heroHtml() {
+  return `
+    <section class="hero">
+      <h1>Name that tune.<br><em class="shimmer" style="${phaseDelay(6000)}">Blend</em> your libraries.</h1>
+      <p>Everyone logs in with Spotify, picks playlists or liked songs, and the game mixes it all into one guess-the-song showdown. Hear the song, pick the title, faster answers score more.</p>
+      <ul>
+        <li><span class="dot" style="background:var(--lime)"></span><span><b>Live rooms</b> · <span class="muted">share a 4-letter code, everyone hears the same song at the same time.</span></span></li>
+        <li><span class="dot" style="background:var(--spotify)"></span><span><b>Spotify or Deezer</b> · <span class="muted">your playlists and liked songs become the quiz, full songs with Spotify Premium.</span></span></li>
+        <li><span class="dot" style="background:var(--coral)"></span><span><b>The blend</b> · <span class="muted">every player gets the same number of rounds, in random order.</span></span></li>
+      </ul>
+    </section>`;
+}
+
+function viewPlay() {
+  const me = S.me;
+  const name = me?.name || '';
+  const code = S.pendingCode || '';
+  return `
+    <section class="card join-card glass">
+      <div class="tt-slot tt-home" data-turntable></div>
+      <div>
+        <label class="label" for="name">Your name</label>
+        <input class="input" id="name" maxlength="20" autocomplete="nickname" placeholder="What should we call you?" value="${esc(name)}" style="margin-top:8px">
+      </div>
+      ${code ? `
+        <button class="btn btn-primary btn-big" data-action="join" data-code="${esc(code)}">Join room ${esc(code)}</button>
+        <button class="btn btn-ghost" data-action="forget-code">Create my own room instead</button>
+      ` : `
+        <button class="btn btn-primary btn-big" data-action="create">Create a room</button>
+        <div class="or">or join friends</div>
+        <div class="join-row">
+          <input class="input input-code" id="code" maxlength="4" placeholder="CODE" autocomplete="off" spellcheck="false" aria-label="Room code">
+          <button class="btn" data-action="join">Join</button>
+        </div>
+      `}
+      ${S.joinError ? `<div class="notice">${esc(S.joinError)}</div>` : ''}
+      ${spotifyBox(me?.spotify, me?.spotifyConfigured)}
+    </section>`;
+}
+
+function spotifyBox(sp, configured) {
+  if (sp) {
+    return `<div class="spotify-box">
+      ${sp.image ? `<img class="avatar" src="${esc(sp.image)}" alt="" referrerpolicy="no-referrer">` : `<span class="avatar" style="background:var(--spotify)" aria-hidden="true">♫</span>`}
+      <div class="spacer"><div class="small muted">Logged in to Spotify</div><b>${esc(sp.name)}</b></div>
+      <button class="btn btn-small btn-ghost" data-action="spotify-logout">Log out</button>
+    </div>`;
+  }
+  if (!configured) {
+    return `<div class="spotify-box small muted"><div>${S.me?.host
+      ? 'Spotify isn’t set up yet. <button class="btn btn-small" data-action="show-setup">Set it up</button>'
+      : 'The host hasn’t connected Spotify yet, so this game uses the Top Charts.'}</div></div>`;
+  }
+  return '';
+}
+
+/** Host only: the friends' link changes each launch, so its Spotify redirect must be added each time. */
+function hostBanner() {
+  const me = S.me;
+  if (!me?.host || !me.publicUrl || !me.spotifyConfigured) return '';
+  const uri = `${me.publicUrl}/callback`;
+  return `<div class="notice info host-banner">
+    <div><b>Friends join at</b> <code>${esc(me.publicUrl)}</code> <button class="btn btn-small" data-action="copy" data-text="${esc(`${me.publicUrl}/r/${S.room?.code || ''}`)}">Copy invite</button></div>
+    <div class="small" style="margin-top:6px">This link is new each launch. For friends to log in, add <code>${esc(uri)}</code> to your Spotify app’s Redirect URIs
+      <button class="btn btn-small" data-action="copy" data-text="${esc(uri)}">Copy</button>
+      <a class="btn btn-small btn-ghost" href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Open dashboard</a></div>
+  </div>`;
+}
+
+function viewLobby() {
+  const r = S.room;
+  const me = myPlayer();
+  const host = isHost();
+  const hostName = r.players.find((p) => p.id === r.hostId)?.name || 'the host';
+  return `
+  <div class="topbar">${logo()}<span class="spacer"></span><button class="btn btn-small btn-ghost" data-action="leave">Leave room</button></div>
+  ${r.notice ? `<div class="notice" style="margin-bottom:16px">${esc(r.notice)}</div>` : ''}
+  ${hostBanner()}
+  <h1 class="sr-only">Room ${esc(r.code)}: lobby</h1>
+  <div class="lobby">
+    <div class="lobby-side">
+      <section class="card code-card glass">
+        <div class="label">Room code</div>
+        <div class="code-tiles" aria-label="${esc(r.code.split('').join(' '))}">${[...r.code].map((ch, i) => `<span aria-hidden="true" style="${phaseDelay(2400, i * 0.18)}">${esc(ch)}</span>`).join('')}</div>
+        <button class="btn btn-small" data-action="copy-link">Copy invite link</button>
+      </section>
+      <section class="card glass">
+        <h2 class="h3">Players (${r.players.filter((p) => p.connected).length})</h2>
+        <ul class="player-list">
+          ${r.players.map((p) => `
+            <li class="player ${p.connected ? '' : 'offline'} ${isNew(`p${r.code}`, p.id) ? 'pop' : ''}" style="--pc:${colorOf(p.id)}">
+              ${avatar(p)}
+              <div class="meta">
+                <div class="name">${esc(p.name)}
+                  ${p.id === r.hostId ? '<span class="badge host">Host</span>' : ''}
+                  ${p.id === r.you ? '<span class="badge you">You</span>' : ''}
+                  ${p.audio === 'spotify'
+                    ? '<span class="badge spotify" title="Plays full songs through Spotify">Full songs</span>'
+                    : p.spotify ? '<span class="badge" title="Hears 30-second clips">Clips</span>' : ''}
+                </div>
+                <div class="src">${p.connected ? esc(sourceSummary(p)) : 'Reconnecting…'}</div>
+              </div>
+              ${kickButton(p)}
+            </li>`).join('')}
+        </ul>
+      </section>
+    </div>
+    <div class="lobby-main">
+      ${viewBlend(r, host, hostName)}
+      ${me?.spotify ? viewMyMusic(me) + viewDeezer(me) : viewDeezer(me) + viewMyMusic(me) /* guests: Deezer is the easy way */}
+    </div>
+  </div>`;
+}
+
+/** Players without a Spotify login add their songs by copy-paste from the Spotify app. */
+function viewPasteBox(me) {
+  if (!S.me?.spotifyConfigured) {
+    return `<section class="card stack glass">
+      <h2 class="h3">Your music</h2>
+      <p class="muted small" style="margin:6px 0 0">Spotify isn’t set up on this game yet, so it uses the Top Charts.</p>
+    </section>`;
+  }
+  const p = me?.pasted;
+  const status = !p ? '' : {
+    pending: 'Looking up your songs…',
+    loading: 'Looking up your songs…',
+    waiting: 'Looking up your songs…',
+    ready: `${plural(p.count, 'song')} in the blend`,
+    error: `Couldn’t look these songs up (${p.reason || 'unknown reason'}). Try pasting them again.`,
+  }[p.status];
+  return `<section class="card glass">
+    <div class="row"><h2 class="h3">Your music</h2><span class="spacer"></span><span class="small muted">${me ? esc(sourceSummary(me)) : ''}</span></div>
+    <p class="muted small" style="margin:6px 0 10px">Add your liked songs or any playlist by copy-paste:</p>
+    <ol class="steps">
+      <li>Open the <b>Spotify app on a computer</b> (or <a href="https://open.spotify.com/collection/tracks" target="_blank" rel="noopener">open.spotify.com</a>).</li>
+      <li>Go to <b>Liked Songs</b> or a playlist and click any song.</li>
+      <li>Press <kbd>Ctrl</kbd> + <kbd>A</kbd> then <kbd>Ctrl</kbd> + <kbd>C</kbd> (<kbd>⌘</kbd> on a Mac).</li>
+      <li>Paste here:</li>
+    </ol>
+    <textarea class="input paste" id="paste" rows="3" placeholder="Paste here (Ctrl + V)" aria-label="Paste your Spotify songs here">${esc(S.pasteDraft || '')}</textarea>
+    ${p ? `<div class="paste-status ${esc(p.status)}" role="status">
+        ${p.image ? `<img src="${esc(p.image)}" alt="">` : `<span class="ph" aria-hidden="true">${p.status === 'ready' ? '✓' : '…'}</span>`}
+        <span class="spacer">${esc(status)}</span>
+        <button class="btn btn-small btn-ghost" data-action="paste-clear">Remove</button>
+      </div>` : ''}
+    <p class="small muted" style="margin:10px 0 0">Paste several times to add more playlists. Phones can’t copy whole lists, so use a computer.
+      ${`<a href="${loginHref()}">Log in with Spotify</a> instead if your account is on the game’s list.`}</p>
+  </section>`;
+}
+
+/** Deezer: public profile (Loved tracks + playlists), playlist or album links. No login. */
+function viewDeezer(me) {
+  const d = me?.deezer;
+  const picked = new Set((d?.picks || []).map((x) => x.id));
+  const fromProfile = new Set((d?.available || []).map((x) => x.id));
+  const extra = (d?.picks || []).filter((x) => !fromProfile.has(x.id)); // pasted playlist/album links
+  const row = (x) => `
+    <button type="button" role="checkbox" aria-checked="${picked.has(x.id)}" id="dz-${esc(x.id)}" class="source ${picked.has(x.id) ? 'on' : ''}" data-action="deezer-toggle" data-id="${esc(x.id)}">
+      ${x.loved ? '<span class="cover dz-loved" aria-hidden="true">♥</span>' : x.image ? `<img class="cover" src="${esc(x.image)}" alt="" loading="lazy">` : '<span class="cover" aria-hidden="true">♫</span>'}
+      <span class="meta"><span class="t">${esc(x.name)}</span><span class="s">${fmt(x.total)} songs${x.kind === 'album' ? ' · album' : ''}</span></span>
+      <span class="check" aria-hidden="true"></span>
+    </button>`;
+  return `<section class="card glass deezer-card">
+    <div class="row">
+      <h2 class="h3"><span class="dz-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Deezer</h2>
+      <span class="spacer"></span><span class="small muted">no login needed</span>
+    </div>
+    ${d?.profile ? `<div class="dz-profile">
+        ${d.profile.image ? `<img class="avatar" src="${esc(d.profile.image)}" alt="">` : ''}
+        <span class="spacer"><span class="small muted">Deezer profile</span><b style="display:block">${esc(d.profile.name)}</b></span>
+        <button class="btn btn-small btn-ghost" data-action="deezer-clear">Remove</button>
+      </div>` : `<p class="muted small" style="margin:6px 0 0">Paste your <b>Deezer profile link</b> to add your Loved tracks and playlists, or any <b>playlist or album link</b>.
+        In the Deezer app: your profile → Share → Copy link.</p>`}
+    <input class="input" id="deezer-link" style="margin-top:12px" placeholder="${d?.profile ? 'Add another Deezer playlist or album link' : 'https://www.deezer.com/profile/…'}" aria-label="Deezer profile, playlist or album link" value="${esc(S.deezerDraft || '')}" autocomplete="off" spellcheck="false">
+    ${(d?.available?.length || extra.length) ? `<div class="source-list">${[...(d?.available || []), ...extra].map(row).join('')}</div>` : ''}
+    ${!d?.profile && extra.length ? `<button class="btn btn-small btn-ghost" data-action="deezer-clear" style="margin-top:8px">Remove all Deezer lists</button>` : ''}
+  </section>`;
+}
+
+function viewMyMusic(me) {
+  if (!me?.spotify) return viewPasteBox(me);
+  const src = me.sources;
+  const lib = S.library;
+  let body;
+  if (S.libraryState === 'loading' || S.libraryState === 'idle') body = `<p class="muted small">Loading your library…</p>`;
+  else if (S.libraryState === 'error') body = `<div class="notice">Couldn’t load your Spotify library. <button class="btn btn-small" data-action="reload-library">Retry</button></div>`;
+  else {
+    const f = S.filter.trim().toLowerCase();
+    const pls = lib.playlists.filter((p) => !f || p.name.toLowerCase().includes(f) || p.owner.toLowerCase().includes(f));
+    const selected = new Set(src.playlists.map((p) => p.id));
+    body = `
+      ${lib.playlists.length > 8 ? `<input class="input" id="filter" placeholder="Search your playlists" aria-label="Search your playlists" value="${esc(S.filter)}" style="margin-top:12px">` : ''}
+      <div class="source-list">
+        ${!f ? `<button type="button" role="checkbox" aria-checked="${src.liked}" id="src-liked" class="source ${src.liked ? 'on' : ''}" data-action="toggle-liked">
+          <span class="cover liked" aria-hidden="true">♥</span>
+          <span class="meta"><span class="t">Liked Songs</span><span class="s">${lib.likedTotal == null ? 'Your saved tracks' : `${fmt(lib.likedTotal)} songs`}</span></span>
+          <span class="check" aria-hidden="true"></span>
+        </button>` : ''}
+        ${pls.map((p) => `
+          <button type="button" role="checkbox" aria-checked="${selected.has(p.id)}" id="src-${esc(p.id)}" class="source ${selected.has(p.id) ? 'on' : ''}" data-action="toggle-playlist" data-id="${esc(p.id)}">
+            ${p.image ? `<img class="cover" src="${esc(p.image)}" alt="" loading="lazy">` : `<span class="cover" aria-hidden="true">♫</span>`}
+            <span class="meta"><span class="t">${esc(p.name)}</span><span class="s">${p.total == null ? '' : `${fmt(p.total)} songs · `}${esc(p.owner)}</span></span>
+            <span class="check" aria-hidden="true"></span>
+          </button>`).join('')}
+        ${!pls.length && f ? `<p class="muted small">No playlist matches “${esc(S.filter)}”.</p>` : ''}
+        ${!lib.playlists.length ? `<p class="muted small">No playlists found on your account.</p>` : ''}
+      </div>`;
+  }
+  return `<section class="card glass">
+    <div class="row"><h2 class="h3">Your music</h2><span class="spacer"></span><span class="small muted">${esc(sourceSummary(me))}</span></div>
+    ${playbackStatus()}
+    ${body}
+  </section>`;
+}
+
+function playbackStatus() {
+  const sp = S.me?.spotify;
+  const relogin = `<a class="btn btn-spotify btn-small" href="/login?return=${encodeURIComponent(location.pathname)}">Reconnect Spotify</a>`;
+  if (!sp) return '';
+  if (!sp.streaming) return `<div class="notice info row" style="margin-top:12px"><span class="spacer">Reconnect Spotify once to allow full-song playback.</span>${relogin}</div>`;
+  if (sp.premium === false) return `<p class="small muted" style="margin:8px 0 0">Full songs need Spotify Premium, so you’ll hear 30-second clips.</p>`;
+  if (SP.status === 'ready') return `<p class="small" style="margin:8px 0 0;color:var(--spotify)">🎧 Full songs play through Spotify in this tab.</p>`;
+  if (SP.status === 'loading') return `<p class="small muted" style="margin:8px 0 0">Starting the Spotify player…</p>`;
+  if (SP.error) {
+    const fix = /reconnect/i.test(SP.error) ? relogin : '';
+    return `<div class="notice info row" style="margin-top:12px"><span class="spacer">${esc(SP.error)}</span>${fix}</div>`;
+  }
+  return '';
+}
+
+/** The mix as a wall of covers: every picked playlist, framed in its owner's color. */
+function blendMosaic(r, contributors, useCharts) {
+  const tiles = [];
+  for (const p of contributors) {
+    const owner = esc(p.name);
+    for (const x of p.deezer?.picks || []) {
+      tiles.push(`<div class="tile ${x.loved ? 'dz-loved' : ''}" style="--pc:${colorOf(p.id)}" title="“${esc(x.name)}” from ${owner}’s Deezer">
+        ${x.loved ? '<span aria-hidden="true">♥</span>' : x.image ? `<img src="${esc(x.image)}" alt="" loading="lazy">` : '<span aria-hidden="true">♫</span>'}
+        <b class="tile-count dz">Deezer</b><em>${owner}</em></div>`);
+    }
+    if (p.pasted?.count) {
+      tiles.push(`<div class="tile pasted" style="--pc:${colorOf(p.id)}" title="${fmt(p.pasted.count)} songs pasted by ${owner}">
+        ${p.pasted.image ? `<img src="${esc(p.pasted.image)}" alt="" loading="lazy">` : '<span aria-hidden="true">📋</span>'}
+        <b class="tile-count">${fmt(p.pasted.count)}</b><em>${owner}</em></div>`);
+    }
+    if (p.sources.liked) {
+      tiles.push(`<div class="tile liked" style="--pc:${colorOf(p.id)}" title="${owner}’s Liked Songs"><span aria-hidden="true">♥</span><em>${owner}</em></div>`);
+    }
+    for (const pl of p.sources.playlists) {
+      tiles.push(`<div class="tile" style="--pc:${colorOf(p.id)}" title="“${esc(pl.name)}” from ${owner}">
+        ${pl.image ? `<img src="${esc(pl.image)}" alt="" loading="lazy">` : '<span aria-hidden="true">♫</span>'}<em>${owner}</em></div>`);
+    }
+  }
+  if (useCharts) {
+    const mini = S.covers.slice(0, 4);
+    tiles.push(`<div class="tile charts" style="--pc:${CHART_COLOR}" title="Top Charts">
+      ${mini.length === 4 ? `<div class="mini">${mini.map((u) => `<img src="${esc(u)}" alt="" loading="lazy">`).join('')}</div>` : '<span aria-hidden="true">★</span>'}<em>Top 100</em></div>`);
+  }
+  const shown = tiles.slice(0, 15);
+  const more = tiles.length - shown.length;
+  return `<div class="mosaic" role="img" aria-label="${tiles.length} sources in the mix">${shown.join('')}${more > 0 ? `<div class="tile more">+${more}</div>` : ''}</div>`;
+}
+
+function viewBlend(r, host, hostName) {
+  const contributors = r.players.filter((p) => (p.spotify && (p.sources.liked || p.sources.playlists.length)) || p.pasted?.count || p.deezer?.picks?.length);
+  const parts = contributors.map((p) => ({ id: p.id, name: p.name, n: p.estimate }));
+  const useCharts = r.settings.charts || !contributors.length;
+  if (useCharts) parts.push({ id: 'charts', name: 'Top Charts', n: 100 });
+  const dis = host ? '' : 'disabled';
+  const seg = (key, label, opts, text = (o) => o) => `<div class="seg" role="group" aria-label="${label}">${opts.map((o) => `<button ${dis} id="set-${key}-${o}" aria-pressed="${r.settings[key] === o}" class="${r.settings[key] === o ? 'on' : ''}" data-action="setting" data-key="${key}" data-value="${o}">${text(o)}</button>`).join('')}</div>`;
+  const tog = (key, label) => `<button ${dis} id="set-${key}" class="toggle ${r.settings[key] ? 'on' : ''}" role="switch" aria-label="${label}" aria-checked="${r.settings[key]}" data-action="setting" data-key="${key}" data-value="${!r.settings[key]}"></button>`;
+
+  const here = r.players.filter((p) => p.connected);
+  const onClips = here.filter((p) => p.audio !== 'spotify');
+  const audioNote = !onClips.length
+    ? '🎧 Everyone plays full songs through Spotify, so any song in the mix can come up.'
+    : onClips.length === here.length
+      ? 'Everyone hears 30-second clips, so only songs that have a clip are used.'
+      : `${onClips.map((p) => p.name).join(', ')} will hear 30-second clips, so only songs that have a clip are used. Everyone else hears the full song.`;
+
+  return `<section class="card glass blend-card">
+    <div class="row"><h2 class="h3">The blend</h2><span class="spacer"></span><span class="small muted">${plural(parts.length, 'source')}</span></div>
+    <p class="muted small" style="margin:6px 0 0">${contributors.length
+      ? (() => {
+          const n = parts.length;
+          const each = Math.floor(r.settings.rounds / n);
+          const split = r.settings.rounds % n ? `${each}–${each + 1}` : `${each}`;
+          return `Same number of rounds for everyone: ${split} each out of ${r.settings.rounds}, mixed in random order${r.settings.preferShared ? ', with a couple of songs you have in common first' : ''}.`;
+        })()
+      : 'Nobody has added music yet, so the game will use the Top Charts. Tick some playlists or paste your songs to make it personal.'}</p>
+    ${blendMosaic(r, contributors, useCharts)}
+    <div class="blend-bar" aria-hidden="true">${parts.map((p) => `<span style="flex-grow:1;--c:${colorOf(p.id)};${phaseDelay(3000)}" title="${esc(p.name)}"></span>`).join('')}</div>
+    <div class="blend-legend">${parts.map((p) => `<span><i style="background:${colorOf(p.id)}"></i>${esc(p.name)} <span class="muted">${p.id === 'charts' ? 'top 100' : `~${fmt(p.n)}`}</span></span>`).join('')}</div>
+    <div class="settings">
+      <div class="setting"><span>Rounds</span>${seg('rounds', 'Rounds', ROUND_OPTIONS)}</div>
+      <div class="setting"><span>Time to answer</span>${seg('roundTime', 'Time to answer', TIME_OPTIONS, (o) => `${o}s`)}</div>
+      <div class="setting"><span>Songs start</span>${seg('startAt', 'Where songs start', ['intro', 'middle'], (o) => (o === 'intro' ? 'From the start' : 'Mid-song'))}</div>
+      <div class="setting"><span>A few songs in common first <span class="small muted">(max 20%)</span></span>${tog('preferShared', 'A few songs in common first')}</div>
+      <div class="setting"><span>Mix in the Top Charts</span>${tog('charts', 'Mix in the Top Charts')}</div>
+    </div>
+    <p class="small muted" style="margin:16px 0 0">${esc(audioNote)}</p>
+    <div class="start-row">
+      ${host
+        ? `<button class="btn btn-primary btn-big btn-glow" data-action="start">▶ Start game</button>
+           <span class="muted small">${here.length < 2 ? 'Share the code. Or play solo to warm up.' : 'Everyone ready?'}</span>`
+        : `<span class="muted">Waiting for ${esc(hostName)} to start the game…</span>`}
+    </div>
+  </section>`;
+}
+
+function viewLoading() {
+  const l = S.room.loading || { message: 'Getting ready…', progress: 0 };
+  return `<div class="topbar">${logo()}</div>
+  <div class="center-stage"><div>
+    <div class="tt-slot tt-big" data-turntable></div>
+    <h1 style="font-size:1.8rem">Mixing your blend</h1>
+    <p class="muted" style="margin:6px 0 0">${esc(l.message)}</p>
+    <div class="progress"><span style="width:${Math.round((l.progress || 0) * 100)}%"></span></div>
+  </div></div>`;
+}
+
+function ranking(players, { counting = false, showAnswered = false } = {}) {
+  const sorted = [...players].sort((a, b) => b.score - a.score);
+  return `<ul class="ranking">${sorted.map((p, i) => `
+    <li class="rank ${p.id === S.room.you ? 'me' : ''} ${i === 0 && p.score > 0 ? 'lead' : ''}" data-id="${esc(p.id)}" style="${p.connected ? '' : 'opacity:.45'}">
+      <span class="pos">${i === 0 && p.score > 0 ? '👑' : i + 1}</span>${avatar(p, 'sm')}
+      <span class="nm">${esc(p.name)}
+        <span class="st">${showAnswered ? (p.answered ? '<b class="ok">✓ answered</b>' : 'listening…') : p.streak > 1 ? `🔥 ${p.streak} in a row` : ''}</span>
+      </span>
+      <span style="text-align:right">
+        <span class="pts" ${counting && p.lastPoints ? `data-count-from="${p.score - p.lastPoints}" data-count-to="${p.score}"` : ''}>${fmt(counting ? p.score - p.lastPoints : p.score)}</span>
+        ${counting && p.lastPoints ? `<span class="delta">+${fmt(p.lastPoints)}</span>` : ''}
+      </span>
+      ${kickButton(p)}
+    </li>`).join('')}</ul>`;
+}
+
+/** Who got how many rounds this game, and anyone whose music couldn't be read. */
+function mixNotice(r) {
+  const mix = r.mix || [];
+  const warnings = r.warnings || [];
+  if (!mix.length && !warnings.length) return '';
+  const serious = warnings.some((w) => w.startsWith('⚠'));
+  return `<div class="notice ${serious ? '' : 'info'} mix-notice" role="status">
+    ${mix.length ? `<div class="mix-line"><b>This game:</b> ${mix.map((m) => `<span class="mix-chip ${m.rounds ? '' : 'zero'}">${esc(m.name)} <b>${m.rounds}</b></span>`).join('')}</div>` : ''}
+    ${warnings.map((w) => `<div class="small">${esc(w)}</div>`).join('')}
+  </div>`;
+}
+
+function viewGame(fresh) {
+  const r = S.room;
+  const g = r.game;
+  if (g.phase === 'countdown') {
+    return `<div class="topbar">${logo()}<span class="spacer"></span><span class="round-pill">Song ${g.index + 1} of ${g.total}</span></div>
+    <div class="center-stage"><div>
+      <h1 class="sr-only">Song ${g.index + 1} of ${g.total} is about to start</h1>
+      ${g.index === 0 ? mixNotice(r) : ''}
+      <div class="label">${g.index === 0 ? 'Get ready' : 'Next song in'}</div>
+      <div class="tt-wrap">
+        <div class="tt-slot tt-big" data-turntable></div>
+        <div class="countdown-num" data-countdown aria-hidden="true">3</div>
+      </div>
+    </div></div>`;
+  }
+  const reveal = g.phase === 'reveal' ? g.reveal : null;
+  const mine = g.myChoice;
+  const myResult = reveal?.results[r.you];
+  const roundKey = `${r.code}:${g.index}`;
+
+  let text;
+  if (reveal) {
+    const t = reveal.track;
+    const owners = reveal.from.map((n) => {
+      const p = r.players.find((x) => x.name === n);
+      return `<span class="chip ${reveal.shared ? 'shared' : ''}"><i style="background:${p ? colorOf(p.id) : CHART_COLOR}"></i>${esc(n)}</span>`;
+    }).join('');
+    text = `<div class="label">${reveal.shared ? '🤝 In common between' : 'From the library of'}</div>
+      <div class="from">${owners}</div>
+      <h2 class="reveal-title">${esc(t.title)}</h2>
+      <div class="muted">${esc(t.artists.join(', '))}${t.album ? ` · <span class="small">${esc(t.album)}</span>` : ''}</div>`;
+  } else {
+    const answered = r.players.filter((p) => p.answered);
+    text = `<div class="label">Song ${g.index + 1} of ${g.total}</div>
+      <h2>${mine ? 'Locked in. Waiting for the others…' : 'What’s playing?'}</h2>
+      <div class="answered-row" aria-hidden="true">${answered.map((p) => `<span class="${isNew(`a${roundKey}`, p.id) ? 'pop' : ''}">${avatar(p, 'sm')}</span>`).join('')}
+        ${answered.length ? `<span class="small muted">${answered.length}/${r.players.filter((p) => p.connected).length} answered</span>` : ''}</div>`;
+  }
+
+  const pop = reveal
+    ? myResult?.correct
+      ? `<div class="points-pop good ${fresh ? 'rise' : ''}" ${fresh ? `data-count-from="0" data-count-to="${myResult.points}"` : ''}>+${fresh ? 0 : fmt(myResult.points)}</div>`
+      : `<div class="points-pop bad ${fresh ? 'rise' : ''}">${mine ? 'Not this time' : 'Too slow!'}</div>`
+    : '';
+
+  const choices = g.choices.map((c, i) => {
+    let cls = '';
+    if (reveal) cls = c.correct ? 'correct' : c.id === mine ? `wrong ${fresh ? 'shake' : ''}` : 'dim';
+    else if (c.id === mine) cls = 'mine';
+    if (fresh && !reveal) cls += ' enter';
+    const pickers = reveal ? (c.pickedBy || []).map((id) => r.players.find((p) => p.id === id)).filter(Boolean) : [];
+    const state = reveal ? (c.correct ? ', correct answer' : c.id === mine ? ', your answer, wrong' : '') : c.id === mine ? ', your answer' : '';
+    return `<button class="choice ${cls}" id="choice-${c.id}" style="--c:${PALETTE[i % PALETTE.length]};animation-delay:${i * 70}ms" data-action="answer" data-id="${c.id}" aria-pressed="${c.id === mine}"
+      aria-label="${c.id.toUpperCase()}: ${esc(c.title)} by ${esc(c.artist)}${state}" aria-keyshortcuts="${i + 1}"
+      ${reveal || mine ? 'aria-disabled="true"' : ''}>
+      <span class="letter" aria-hidden="true">${c.id.toUpperCase()}</span>
+      <span class="ct">${esc(c.title)}</span>
+      <span class="ca">${esc(c.artist)}</span>
+      ${reveal ? `<span class="pickers">${pickers.map((p) => avatar(p, 'sm')).join('')}</span>` : ''}
+    </button>`;
+  }).join('');
+
+  return `<div class="topbar">${logo()}<span class="spacer"></span><span class="small muted">Room ${esc(r.code)}</span></div>
+  ${g.index === 0 ? mixNotice(r) : ''}
+  <div class="game">
+    <div>
+      <div class="game-head">
+        <h1 class="round-pill"><span class="sr-only">Song </span>${g.index + 1}<span aria-hidden="true">/</span><span class="sr-only"> of </span>${g.total}</h1>
+        <div class="timer" data-timer-bar aria-hidden="true"><span style="width:${reveal ? 0 : 100}%"></span></div>
+        <span class="timer-num" data-timer-num aria-hidden="true">${reveal ? '' : g.duration}</span>
+      </div>
+      <div class="card stage glass ${reveal ? 'is-reveal' : ''}">
+        <div class="tt-slot tt-stage" data-turntable></div>
+        <div class="stage-text">${text}</div>
+        ${pop}
+      </div>
+      <div class="choices">${choices}</div>
+    </div>
+    <aside class="card glass">
+      <h2 class="h3">Ranking</h2>
+      ${ranking(r.players, { counting: !!reveal && fresh, showAnswered: !reveal })}
+      <label class="vol">🔈<input type="range" id="volume" min="0" max="1" step="0.05" value="${volume}" aria-label="Volume">🔊</label>
+    </aside>
+  </div>`;
+}
+
+function viewFinal(fresh) {
+  const r = S.room;
+  const sorted = [...r.players].sort((a, b) => b.score - a.score);
+  const [p1, p2, p3] = sorted;
+  const place = (p, n) => (p
+    ? `<div class="place p${n} ${fresh ? 'rise' : ''}">
+        ${n === 1 ? '<span class="crown" aria-hidden="true">👑</span>' : ''}${avatar(p)}
+        <b>${esc(p.name)}</b><span class="muted small">${fmt(p.score)} pts</span>
+        <div class="block" style="--pc:${colorOf(p.id)}">${n}</div></div>`
+    : '<div></div>');
+  const winnerIsMe = p1?.id === r.you;
+  return `<div class="topbar">${logo()}<span class="spacer"></span><button class="btn btn-small btn-ghost" data-action="leave">Leave room</button></div>
+  <div style="text-align:center;margin:8px 0 6px">
+    <div class="label">Game over</div>
+    <h1 class="final-title">${winnerIsMe ? 'You win! 🏆' : `${esc(p1?.name || '')} wins!`}</h1>
+    <div class="start-row" style="justify-content:center;margin-top:12px">
+      ${isHost() ? `<button class="btn btn-primary btn-big btn-glow" data-action="lobby">Play again</button>` : `<span class="muted">Waiting for the host to start another round…</span>`}
+    </div>
+  </div>
+  <div class="podium">${place(p2, 2)}${place(p1, 1)}${place(p3, 3)}</div>
+  ${mixNotice(r)}
+  <div class="final-grid">
+    <section class="card glass"><h2 class="h3">Final standings</h2>${ranking(r.players)}</section>
+    <section class="card glass"><h2 class="h3">Tracklist</h2>
+      <p class="muted small" style="margin:6px 0 0">Liked one? Open it in Spotify.</p>
+      <ul class="track-grid">${r.final.tracks.map((t, i) => `
+        <li style="animation-delay:${fresh ? i * 60 : 0}ms" class="${fresh ? 'enter' : ''}">
+          <a target="_blank" rel="noopener" href="${t.spotifyId
+            ? `https://open.spotify.com/track/${encodeURIComponent(t.spotifyId)}`
+            : `https://open.spotify.com/search/${encodeURIComponent(`${t.title} ${t.artists[0]}`)}`}" aria-label="${esc(t.title)} by ${esc(t.artists.join(', '))}, open in Spotify">
+            ${t.image ? `<img src="${esc(t.image)}" alt="" loading="lazy">` : '<span class="ph"></span>'}
+            <span class="tn">${i + 1}</span>
+            <span class="meta"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artists.join(', '))}</span><span class="s">from ${esc(t.from.join(' & '))}</span></span>
+          </a>
+        </li>`).join('')}</ul>
+    </section>
+  </div>`;
+}
+
+// ---------------------------------------------------------------- render
+
+function currentKey(r) {
+  if (!r) return 'home';
+  return `${r.code}:${r.state}:${r.game?.index ?? ''}:${r.game?.phase ?? ''}`;
+}
+
+function render() {
+  const active = document.activeElement;
+  const focusId = active?.id;
+  const sel = focusId && 'selectionStart' in active ? [active.selectionStart, active.selectionEnd] : null;
+  const scrollers = [...document.querySelectorAll('.source-list')].map((el) => el.scrollTop);
+  const settle = flip('.rank[data-id]');
+
+  const r = S.room;
+  const key = currentKey(r);
+  const fresh = key !== S.viewKey;
+  S.viewKey = key;
+
+  let html;
+  if (!r) html = viewHome();
+  else if (r.state === 'lobby') html = viewLobby();
+  else if (r.state === 'loading') html = viewLoading();
+  else if (r.state === 'playing' && r.game) html = viewGame(fresh);
+  else if (r.state === 'final' && r.final) html = viewFinal(fresh);
+  else html = viewLoading();
+  $app.innerHTML = html;
+  document.body.classList.toggle('at-home', !r);
+
+  document.querySelectorAll('.source-list').forEach((el, i) => { el.scrollTop = scrollers[i] || 0; });
+  if (focusId) {
+    const el = document.getElementById(focusId);
+    if (el) {
+      el.focus({ preventScroll: true });
+      if (sel) try { el.setSelectionRange(...sel); } catch { /* not a text input */ }
+    }
+  }
+  settle();
+  if (fresh) for (const el of $app.querySelectorAll('[data-count-to]')) countUp(el, Number(el.dataset.countFrom), Number(el.dataset.countTo));
+  updateVisuals();
+  tick();
+}
+
+/** Turntable mode + ambient background for the current screen. */
+function updateVisuals() {
+  const r = S.room;
+  const slot = $app.querySelector('[data-turntable]');
+  if (slot) turntable.mount(slot);
+  const g = r?.state === 'playing' ? r.game : null;
+  const glow = (a, b) => `radial-gradient(60% 50% at 25% 25%, ${a}, transparent 70%), radial-gradient(55% 50% at 80% 80%, ${b}, transparent 70%)`;
+
+  if (!r) {
+    turntable.set({ mode: 'idle', accent: PALETTE[0] });
+    ambient.set('home', null);
+  } else if (r.state === 'lobby') {
+    turntable.set({ mode: 'idle' });
+    const cs = r.players.map((p) => colorOf(p.id));
+    ambient.set(`lobby:${cs.join()}`, glow(cs[0] || PALETTE[0], cs[1] || PALETTE[1]));
+  } else if (r.state === 'loading') {
+    turntable.set({ mode: 'loading', accent: PALETTE[0], covers: r.loading?.covers || [] });
+    ambient.set('loading', glow(PALETTE[0], PALETTE[1]));
+  } else if (g) {
+    if (g.phase === 'reveal') {
+      const img = g.reveal.track.image;
+      turntable.set({ mode: 'reveal', cover: img || null, accent: S.accent });
+      ambient.set(`reveal:${g.index}`, img ? `center / cover no-repeat url("${img.replace(/"/g, '%22')}")` : glow(S.accent, PALETTE[2]));
+    } else {
+      const acc = PALETTE[g.index % PALETTE.length];
+      turntable.set({ mode: g.phase, accent: acc, cover: null });
+      ambient.set(`q:${g.index}`, glow(acc, PALETTE[(g.index + 2) % PALETTE.length]));
+    }
+  } else if (r.state === 'final') {
+    const top = [...r.players].sort((a, b) => b.score - a.score)[0];
+    ambient.set('final', glow(top ? colorOf(top.id) : PALETTE[0], PALETTE[3]));
+  }
+}
+
+/** Effects that belong to a change of phase rather than to a re-render. */
+function onTransition(prev, st) {
+  const g = st.state === 'playing' ? st.game : null;
+  const pg = prev?.state === 'playing' ? prev.game : null;
+  if (g && g.phase === 'reveal' && (pg?.phase !== 'reveal' || pg?.index !== g.index)) {
+    const img = g.reveal.track.image;
+    coverColor(img).then((c) => {
+      S.accent = c || PALETTE[g.index % PALETTE.length];
+      document.documentElement.style.setProperty('--accent', S.accent);
+      turntable.set({ accent: S.accent });
+    });
+    if (g.reveal.results[st.you]?.correct) {
+      requestAnimationFrame(() => {
+        const el = document.querySelector('.choice.correct');
+        const b = el?.getBoundingClientRect();
+        if (b) confetti({ x: b.left + b.width / 2, y: b.top + b.height / 2, count: 70, power: 10 });
+      });
+    }
+  }
+  if (g && g.phase !== 'reveal') document.documentElement.style.setProperty('--accent', PALETTE[g.index % PALETTE.length]);
+  if (st.state === 'final' && prev?.state !== 'final') {
+    const top = [...st.players].sort((a, b) => b.score - a.score)[0];
+    confetti({ rain: true, count: 180 });
+    if (top?.id === st.you) setTimeout(() => confetti({ y: innerHeight * 0.35, count: 140, power: 14 }), 300);
+  }
+  if (st.state === 'lobby' && prev?.state !== 'lobby') document.documentElement.style.removeProperty('--accent');
+}
+
+// ---------------------------------------------------------------- screen-reader announcements
+
+const $sr = document.getElementById('sr');
+let warned = null;
+
+function announce(text) {
+  $sr.textContent = '';
+  setTimeout(() => { $sr.textContent = text; }, 60); // re-trigger even if the text repeats
+}
+
+function announceChanges(prev, st) {
+  const g = st.state === 'playing' ? st.game : null;
+  const pg = prev?.state === 'playing' ? prev.game : null;
+  if (st.state === 'loading' && prev?.state !== 'loading') announce('Mixing your blend. The game starts in a moment.');
+  if (g && (g.phase !== pg?.phase || g.index !== pg?.index)) {
+    if (g.phase === 'countdown') announce(`Song ${g.index + 1} of ${g.total} starts in 3 seconds.`);
+    if (g.phase === 'question') announce('Listen. Pick the title with keys 1 to 4, or the buttons.');
+    if (g.phase === 'reveal') {
+      const res = g.reveal.results[st.you];
+      const c = g.choices.find((x) => x.correct);
+      const me = st.players.find((p) => p.id === st.you);
+      announce(`${res?.correct ? `Correct, plus ${res.points} points.` : res ? 'Wrong.' : 'Time’s up.'} It was ${c.title} by ${c.artist}. You have ${me?.score ?? 0} points.`);
+    }
+  }
+  if (st.state === 'final' && prev?.state !== 'final') {
+    const top = [...st.players].sort((a, b) => b.score - a.score)[0];
+    announce(`Game over. ${top.id === st.you ? 'You win' : `${top.name} wins`} with ${top.score} points.`);
+  }
+  if (st.state === 'lobby' && prev?.state === 'lobby') {
+    const before = new Set(prev.players.map((p) => p.id));
+    const joined = st.players.filter((p) => !before.has(p.id)).map((p) => p.name);
+    if (joined.length) announce(`${joined.join(', ')} joined.`);
+  }
+}
+
+// ---------------------------------------------------------------- timer / countdown
+
+function tick() {
+  const g = S.room?.state === 'playing' ? S.room.game : null;
+  if (!g) return;
+  const left = Math.max(0, g.deadline - now());
+  const cd = document.querySelector('[data-countdown]');
+  if (cd) {
+    const n = String(Math.max(1, Math.ceil(left / 1000)));
+    if (cd.textContent !== n || !cd.classList.contains('beat')) {
+      cd.textContent = n;
+      cd.classList.remove('beat');
+      void cd.offsetWidth; // restart the pulse
+      cd.classList.add('beat');
+    }
+  }
+  const bar = document.querySelector('[data-timer-bar]');
+  const num = document.querySelector('[data-timer-num]');
+  if (bar && g.phase === 'question') {
+    const total = g.duration * 1000;
+    bar.firstElementChild.style.width = `${(left / total) * 100}%`;
+    bar.classList.toggle('low', left < 4000);
+    if (num) {
+      num.textContent = Math.ceil(left / 1000);
+      num.classList.toggle('low', left < 4000);
+    }
+    const warnKey = `${S.room.code}:${g.index}`;
+    if (left > 0 && left < 5000 && !g.myChoice && warned !== warnKey) {
+      warned = warnKey;
+      announce('5 seconds left');
+    }
+  }
+}
+(function loop() { tick(); requestAnimationFrame(loop); })();
+
+// ---------------------------------------------------------------- audio: 30-second clips
+
+function makeAudio() {
+  const a = new Audio();
+  a.preload = 'auto';
+  a.crossOrigin = 'anonymous'; // clip CDN sends CORS headers, which lets the visualizer read the sound
+  return a;
+}
+let audio = makeAudio();
+let preload = makeAudio();
+let playingKey = null;
+
+function load(el, url) {
+  if (url && el.src !== url) { el.src = url; el.load(); }
+}
+
+// Real-time frequency data for the turntable ring. Only wired once the AudioContext is
+// running (it needs a click), otherwise routing audio through it would mute the clips.
+let actx = null;
+let graphReady = false;
+function ensureAudioGraph() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    actx ||= new AC();
+    actx.resume().then(() => {
+      if (graphReady || actx.state !== 'running') return;
+      const analyser = actx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.78;
+      for (const el of [audio, preload]) actx.createMediaElementSource(el).connect(analyser);
+      analyser.connect(actx.destination);
+      turntable.setAnalyser(analyser);
+      graphReady = true;
+    }).catch(() => {});
+  } catch { /* visualizer falls back to its animation */ }
+}
+
+// ---- Spotify full-song playback (Premium) -------------------------------------------
+// The real song plays in this tab through Spotify's Web Playback SDK, starting at the
+// position the server picked so everyone hears the same part. Phones (the SDK is
+// desktop-only), non-Premium accounts and guests fall back to the 30-second clip.
+
+const SP = { player: null, deviceId: null, ready: false, status: 'off', error: null, token: null, tokenExp: 0, activated: false };
+const IS_MOBILE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
+  || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent)); // iPadOS
+let spKey = null; // round whose Spotify playback has started
+let spTimer = null;
+
+async function spToken() {
+  if (SP.token && Date.now() < SP.tokenExp - 60_000) return SP.token;
+  const res = await fetch('/api/spotify/token');
+  if (!res.ok) throw new Error('Spotify session expired');
+  const j = await res.json();
+  SP.token = j.accessToken;
+  SP.tokenExp = j.expiresAt;
+  return SP.token;
+}
+
+function spSetStatus(status, error = null) {
+  SP.status = status;
+  SP.error = error;
+  SP.ready = status === 'ready';
+  reportAudio();
+  render();
+}
+
+function reportAudio() {
+  if (S.room) socket.emit('audio:mode', { mode: SP.ready ? 'spotify' : 'clips' });
+}
+
+function initSpotifyPlayer() {
+  const sp = S.me?.spotify;
+  if (SP.player || SP.status !== 'off' || !sp?.streaming || sp.premium === false) return;
+  if (IS_MOBILE) {
+    spSetStatus('unsupported', 'Spotify’s web player doesn’t run on phones or tablets, so you’ll hear 30-second clips here.');
+    return;
+  }
+  SP.status = 'loading';
+  window.onSpotifyWebPlaybackSDKReady = () => {
+    const player = new window.Spotify.Player({
+      name: 'Earworm',
+      getOAuthToken: (cb) => spToken().then(cb, () => spSetStatus('error', 'Your Spotify session expired, reconnect Spotify.')),
+      volume,
+    });
+    player.addListener('ready', ({ device_id: id }) => { SP.deviceId = id; spSetStatus('ready'); });
+    player.addListener('not_ready', () => spSetStatus('loading'));
+    player.addListener('initialization_error', ({ message }) => spSetStatus('unsupported', `This browser can’t run Spotify’s player (${message}). You’ll hear 30-second clips.`));
+    player.addListener('authentication_error', () => spSetStatus('error', 'Spotify refused the player login. Reconnect Spotify.'));
+    player.addListener('account_error', () => spSetStatus('error', 'Full songs need Spotify Premium. You’ll hear 30-second clips.'));
+    player.addListener('playback_error', ({ message }) => console.warn('Spotify playback error:', message));
+    player.connect();
+    SP.player = player;
+  };
+  const s = document.createElement('script');
+  s.src = 'https://sdk.scdn.co/spotify-player.js';
+  s.onerror = () => spSetStatus('error', 'Couldn’t load Spotify’s player (blocked by an extension?). You’ll hear 30-second clips.');
+  document.head.append(s);
+  setTimeout(() => {
+    if (SP.status === 'loading') spSetStatus('error', 'Spotify’s player didn’t start. You’ll hear 30-second clips.');
+  }, 20_000);
+}
+
+async function spPlay(uri, positionMs) {
+  const token = await spToken();
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  const play = () => fetch(`https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(SP.deviceId)}`, {
+    method: 'PUT', headers, body: JSON.stringify({ uris: [uri], position_ms: Math.max(0, Math.round(positionMs)) }),
+  });
+  let res = await play();
+  if (res.status === 404) {
+    // The browser player isn't registered as a device yet: transfer to it, then retry.
+    await fetch('https://api.spotify.com/v1/me/player', { method: 'PUT', headers, body: JSON.stringify({ device_ids: [SP.deviceId], play: false }) });
+    res = await play();
+  }
+  if (!res.ok) throw new Error(`Spotify play failed (${res.status})`);
+}
+
+function spPause() {
+  SP.player?.pause().catch(() => {});
+}
+
+function startSpotify(g, key) {
+  if (spKey === key) return;
+  spKey = key;
+  const late = g.phase === 'question' ? Math.max(0, now() - g.startedAt) : 0; // late joiners catch up
+  SP.player?.setVolume(volume).catch(() => {});
+  spPlay(g.spotifyUri, g.positionMs + late).catch((e) => {
+    console.warn(e);
+    spKey = null;
+    const cur = S.room?.game;
+    if (cur && String(cur.index) === key && cur.audio) playClip(cur, key); // fall back to the clip
+    else toast('Spotify couldn’t play this song.');
+  });
+}
+
+// ---- routing: which source plays this round -----------------------------------------
+
+function playClip(g, key) {
+  if (!g.audio) return;
+  if (preload.src === g.audio) [audio, preload] = [preload, audio];
+  else load(audio, g.audio);
+  preload.pause();
+  playingKey = key;
+  audio.volume = volume;
+  const offset = g.phase === 'question' ? Math.max(0, (now() - g.startedAt) / 1000) : 0;
+  try { audio.currentTime = offset < 25 ? offset : 0; } catch { /* metadata not loaded yet */ }
+  audio.play().then(() => { $soundPrompt.hidden = true; }).catch(() => { $soundPrompt.hidden = false; });
+}
+
+function syncAudio() {
+  const r = S.room;
+  const g = r?.state === 'playing' ? r.game : null;
+  if (!g) {
+    audio.pause();
+    if (spKey !== null) spPause();
+    clearTimeout(spTimer);
+    playingKey = null;
+    spKey = null;
+    $soundPrompt.hidden = true;
+    return;
+  }
+  const key = `${g.index}`;
+  const viaSpotify = SP.ready && !!g.spotifyUri;
+  if (g.phase === 'countdown') {
+    if (playingKey !== null && playingKey !== key) { audio.pause(); playingKey = null; }
+    if (spKey !== null && spKey !== key) { spPause(); spKey = null; }
+    if (viaSpotify && spKey !== key) {
+      // Spotify needs a moment to start: fire it just before the question opens.
+      clearTimeout(spTimer);
+      spTimer = setTimeout(() => startSpotify(g, key), Math.max(0, g.deadline - now() - 500));
+    } else if (!viaSpotify) {
+      load(preload, g.audio);
+    }
+  } else if (g.phase === 'question') {
+    if (viaSpotify) startSpotify(g, key);
+    else if (playingKey !== key) playClip(g, key);
+  } else if (g.phase === 'reveal') {
+    if (g.nextAudio) load(preload, g.nextAudio);
+  }
+}
+
+$soundPrompt.addEventListener('click', () => {
+  ensureAudioGraph();
+  audio.play().then(() => { $soundPrompt.hidden = true; }).catch(() => toast('Your browser is still blocking audio.'));
+});
+
+// ---------------------------------------------------------------- actions
+
+function nameValue() {
+  const v = document.getElementById('name')?.value.trim() || S.me?.name || '';
+  if (!v) { toast('Pick a name first'); document.getElementById('name')?.focus(); return null; }
+  S.me.name = v.slice(0, 20);
+  return S.me.name;
+}
+
+function onJoined(res, code) {
+  if (!res?.ok) {
+    S.joinError = res?.error || 'Couldn’t join.';
+    if (res?.login) {
+      // Not logged in to Spotify (e.g. the login ran out): log in, then come back to this room.
+      S.me.spotify = null;
+      S.pendingCode = code || null;
+      S.room = null;
+      S.joinError = null;
+    } else {
+      S.pendingCode = null;
+      history.replaceState(null, '', '/');
+    }
+    render();
+    return;
+  }
+  S.joinError = null;
+  S.pendingCode = null;
+  if (location.pathname !== `/r/${res.code}`) history.replaceState(null, '', `/r/${res.code}`);
+  if (S.me.spotify && S.libraryState === 'idle') loadLibrary();
+  reportAudio();
+}
+
+function joinRoom(code, name) {
+  socket.emit('room:join', { code, name }, (res) => onJoined(res, code));
+}
+
+async function refreshMe() {
+  try {
+    S.me = await (await fetch('/api/me')).json();
+  } catch { /* keep the old one */ }
+}
+
+async function loadLibrary() {
+  S.libraryState = 'loading';
+  render();
+  try {
+    const res = await fetch('/api/library');
+    if (res.status === 401) {
+      S.me.spotify = null;
+      S.libraryState = 'idle';
+      toast('Your Spotify session expired, connect again.');
+      return render();
+    }
+    if (!res.ok) throw new Error();
+    S.library = await res.json();
+    S.libraryState = 'ready';
+  } catch {
+    S.libraryState = 'error';
+  }
+  render();
+}
+
+function emitSources(next) {
+  const me = myPlayer();
+  if (!me) return;
+  me.sources = next; // optimistic
+  socket.emit('sources:set', next);
+  render();
+}
+
+const actions = {
+  home(e) { e.preventDefault(); if (S.room) actions.leave(); },
+  create() {
+    const name = nameValue();
+    if (name) socket.emit('room:create', { name }, onJoined);
+  },
+  join(e, el) {
+    const name = nameValue();
+    const code = (el.dataset.code || document.getElementById('code')?.value || '').trim().toUpperCase();
+    if (!name) return;
+    if (!/^[A-Z]{4}$/.test(code)) { toast('Room codes are 4 letters'); return; }
+    joinRoom(code, name);
+  },
+  'forget-code'() { S.pendingCode = null; history.replaceState(null, '', '/'); render(); },
+  leave() {
+    socket.emit('room:leave');
+    S.room = null;
+    history.replaceState(null, '', '/');
+    syncAudio();
+    render();
+  },
+  'copy-link'() {
+    // The host plays on 127.0.0.1, which only works on their computer: invite with the public link.
+    const origin = S.me?.host && S.me.publicUrl ? S.me.publicUrl : location.origin;
+    const url = `${origin}/r/${S.room.code}`;
+    navigator.clipboard?.writeText(url).then(() => toast('Invite link copied'), () => toast(url, 6000));
+  },
+  async 'spotify-logout'() {
+    if (S.room) actions.leave();
+    await fetch('/api/spotify/logout', { method: 'POST' });
+    SP.player?.disconnect();
+    Object.assign(SP, { player: null, deviceId: null, ready: false, status: 'off', error: null, token: null });
+    S.me.spotify = null;
+    S.me.name = '';
+    S.library = null;
+    S.libraryState = 'idle';
+    render();
+  },
+  copy(e, el) {
+    const text = el.dataset.text;
+    navigator.clipboard?.writeText(text).then(() => toast('Copied'), () => toast(text, 6000));
+  },
+  async 'save-setup'() {
+    const clientId = document.getElementById('client-id')?.value.trim() || '';
+    const res = await fetch('/api/setup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientId }) });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      S.setupError = body.error || 'Couldn’t save.';
+      return render();
+    }
+    S.setupError = null;
+    await refreshMe();
+    toast('Spotify is connected. Log in to play!');
+    render();
+  },
+  'paste-clear'() { socket.emit('pasted:clear'); },
+  kick(e, el) {
+    const name = el.dataset.name;
+    if (!confirm(`Remove ${name} from the room?\n\nAll of ${name}’s songs leave the game too, and ${name} can’t come back to this room.`)) return;
+    socket.emit('player:kick', { id: el.dataset.id });
+    toast(`${name} was removed`);
+  },
+  'deezer-toggle'(e, el) { e.preventDefault(); socket.emit('deezer:toggle', { id: el.dataset.id }); },
+  'deezer-clear'() { socket.emit('deezer:clear'); },
+  'skip-setup'() { S.skipSetup = true; render(); },
+  'show-setup'() { S.skipSetup = false; render(); },
+  'reload-library'() { loadLibrary(); },
+  'toggle-liked'(e) {
+    e.preventDefault();
+    const me = myPlayer();
+    emitSources({ ...me.sources, liked: !me.sources.liked, likedTotal: S.library?.likedTotal || 0 });
+  },
+  'toggle-playlist'(e, el) {
+    e.preventDefault();
+    const me = myPlayer();
+    const id = el.dataset.id;
+    const has = me.sources.playlists.some((p) => p.id === id);
+    const pl = S.library.playlists.find((p) => p.id === id);
+    const playlists = has
+      ? me.sources.playlists.filter((p) => p.id !== id)
+      : [...me.sources.playlists, { id, name: pl.name, total: pl.total || 0, image: pl.image || null }];
+    emitSources({ ...me.sources, playlists });
+  },
+  setting(e, el) {
+    const key = el.dataset.key;
+    let value = el.dataset.value;
+    value = value === 'true' ? true : value === 'false' ? false : /^\d+$/.test(value) ? Number(value) : value;
+    socket.emit('settings:set', { [key]: value });
+  },
+  start() {
+    audio.play().catch(() => {}); // unlock audio on this click so the first clip can autoplay
+    audio.pause();
+    socket.emit('game:start');
+  },
+  answer(e, el) {
+    const g = S.room?.game;
+    if (!g || g.phase !== 'question' || g.myChoice) return;
+    g.myChoice = el.dataset.id; // optimistic
+    socket.emit('answer', { choiceId: el.dataset.id });
+    render();
+  },
+  lobby() { socket.emit('game:lobby'); },
+};
+
+document.addEventListener('click', (e) => {
+  ensureAudioGraph();
+  // Browsers only let the Spotify player make sound after a click on the page.
+  if (SP.player && !SP.activated) {
+    SP.activated = true;
+    SP.player.activateElement?.();
+  }
+  const el = e.target.closest('[data-action]');
+  if (!el || el.disabled) return;
+  const fn = actions[el.dataset.action];
+  if (fn) fn(e, el);
+});
+
+// Answers register on press, not on click: other players' answers re-render the screen,
+// and a click whose button was replaced between press and release would be lost.
+document.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  const el = e.target.closest('[data-action="answer"]');
+  if (el) actions.answer(e, el);
+});
+
+// Pasting adds the songs right away (no button): the lobby re-renders whenever anyone
+// changes anything, so text waiting in the box would be at risk.
+let pasteTimer = null;
+const DEEZER_LINK = /deezer\.com\/|link\.deezer\.com|deezer\.page\.link|dzr\.page\.link/i;
+
+function submitDeezer(text) {
+  text = (text || '').trim();
+  if (!text) return;
+  S.deezerBusy = true;
+  socket.emit('deezer:add', { text }, (res) => {
+    S.deezerDraft = '';
+    S.deezerBusy = false;
+    if (res?.ok) {
+      const msg = res.profile
+        ? `Added ${res.profile}’s Deezer${res.added ? ` (${res.added} ticked)` : ''}. Tick any playlists you want.`
+        : `Added “${res.added}” from Deezer`;
+      toast(msg, 4000);
+      announce(msg);
+    } else {
+      toast(res?.error || 'Couldn’t add that Deezer link.', 6000);
+    }
+    render();
+  });
+}
+
+function submitPaste() {
+  const text = (S.pasteDraft || '').trim();
+  if (!text) return;
+  if (DEEZER_LINK.test(text) && !/open\.spotify\.com|spotify:track:/.test(text)) {
+    S.pasteDraft = '';
+    return submitDeezer(text); // a Deezer link pasted in the Spotify box: handle it anyway
+  }
+  socket.emit('pasted:add', { text }, (res) => {
+    S.pasteDraft = '';
+    if (res?.ok) {
+      toast(res.added ? `Added ${plural(res.added, 'song')} (${fmt(res.total)} in total)` : 'Those songs were already in your list.');
+      announce(`Added ${res.added} songs.`);
+    } else {
+      toast(res?.error || 'Couldn’t add those songs.', 6000);
+    }
+    render();
+  });
+}
+
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'filter') { S.filter = e.target.value; render(); }
+  if (e.target.id === 'paste') {
+    S.pasteDraft = e.target.value;
+    clearTimeout(pasteTimer);
+    pasteTimer = setTimeout(submitPaste, 400);
+  }
+  if (e.target.id === 'deezer-link') {
+    S.deezerDraft = e.target.value;
+    clearTimeout(pasteTimer);
+    // a whole link pasted: add it right away; typing waits for Enter
+    if (e.inputType === 'insertFromPaste') {
+      pasteTimer = setTimeout(() => submitDeezer(S.deezerDraft), 400);
+    }
+  }
+  if (e.target.id === 'volume') {
+    volume = Number(e.target.value);
+    audio.volume = volume;
+    SP.player?.setVolume(volume).catch(() => {});
+    store.set('volume', volume);
+  }
+  if (e.target.id === 'code') e.target.value = e.target.value.toUpperCase().replace(/[^A-Z]/g, '');
+});
+
+document.addEventListener('keydown', (e) => {
+  ensureAudioGraph();
+  if (e.key === 'Enter' && e.target.id === 'deezer-link') {
+    clearTimeout(pasteTimer);
+    submitDeezer(e.target.value);
+    return;
+  }
+  if (e.key === 'Enter' && (e.target.id === 'code' || e.target.id === 'name')) {
+    const btn = document.querySelector('[data-action="join"]') && (e.target.id === 'code' || S.pendingCode)
+      ? document.querySelector('[data-action="join"]')
+      : document.querySelector('[data-action="create"]');
+    btn?.click();
+  }
+  // 1-4 / A-D to answer
+  const g = S.room?.game;
+  if (g?.phase === 'question' && !g.myChoice && !/INPUT|TEXTAREA/.test(e.target.tagName)) {
+    const idx = '1234'.indexOf(e.key) >= 0 ? '1234'.indexOf(e.key) : 'abcd'.indexOf(e.key.toLowerCase());
+    const c = g.choices[idx];
+    if (c) document.querySelector(`[data-action="answer"][data-id="${c.id}"]`)?.click();
+  }
+});
+
+// ---------------------------------------------------------------- socket
+
+socket.on('room:state', (st) => {
+  S.offset = st.serverNow - Date.now();
+  const prev = S.room;
+  S.room = st;
+  announceChanges(prev, st);
+  syncAudio();
+  render();
+  onTransition(prev, st);
+});
+
+socket.on('connect', () => {
+  // After a dropped connection, rejoin the same room (the server keeps our seat and score).
+  if (S.room) joinRoom(S.room.code, S.me.name);
+});
+
+socket.on('room:kicked', () => {
+  S.room = null;
+  S.pendingCode = null;
+  S.joinError = 'The host removed you from that room.';
+  history.replaceState(null, '', '/');
+  syncAudio();
+  render();
+  toast('The host removed you from the room', 5000);
+  announce('The host removed you from the room.');
+});
+
+socket.on('connect_error', () => toast('Connection lost, retrying…'));
+
+// ---------------------------------------------------------------- boot
+
+(async function init() {
+  await refreshMe();
+  S.me ||= { name: '', spotify: null, spotifyConfigured: false };
+
+  const qs = new URLSearchParams(location.search);
+  if (qs.get('spotify_error')) toast(qs.get('spotify_error'), 6000);
+  if (location.search) history.replaceState(null, '', location.pathname);
+
+  socket.connect();
+  initSpotifyPlayer();
+  const m = location.pathname.match(/^\/r\/([A-Za-z]{4})\/?$/);
+  if (m) {
+    const code = m[1].toUpperCase();
+    const canPlay = !!(S.me.spotify || S.me.name);
+    if (canPlay) joinRoom(code, S.me.name);
+    else S.pendingCode = code;
+  }
+  render();
+
+  // Album covers for the home wall and the Top Charts tile.
+  fetch('/api/covers').then((r) => r.json()).then((urls) => {
+    if (!Array.isArray(urls) || !urls.length) return;
+    S.covers = urls;
+    document.body.prepend(coverWall(urls));
+    if (S.room?.state === 'lobby') render();
+  }).catch(() => {});
+})();

@@ -1,0 +1,16 @@
+# One-click deploy on Render (https://render.com): New > Blueprint > pick this repo.
+# Render gives the app a fixed https URL (https://<name>.onrender.com) that the server
+# picks up automatically through RENDER_EXTERNAL_URL.
+services:
+  - type: web
+    name: earworm
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /api/me
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: SPOTIFY_CLIENT_ID
+        sync: false # Render asks for it when you create the service

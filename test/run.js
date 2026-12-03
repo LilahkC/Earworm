@@ -1,0 +1,877 @@
+// Run with: npm test   (needs internet: uses Deezer's public API for clips)
+
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { io as connect } from 'socket.io-client';
+import { blend, pickBalanced } from '../lib/blend.js';
+import { normalizeSpotifyTrack, trackKey, cleanTitle, extractTrackIds, shuffle } from '../lib/util.js';
+import { SpotifyClient } from '../lib/spotify.js';
+import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly } from '../lib/deezer.js';
+import { Room, makeChoices } from '../lib/room.js';
+import { isJapanese, romanizeKana, toEnglish } from '../lib/names.js';
+
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+let failures = 0;
+async function test(name, fn) {
+  const t0 = Date.now();
+  try {
+    await fn();
+    console.log(`  ok   ${name} (${Date.now() - t0} ms)`);
+  } catch (e) {
+    failures++;
+    console.log(`  FAIL ${name}\n       ${e.stack.split('\n').slice(0, 3).join('\n       ')}`);
+  }
+}
+
+const T = (title, artist, extra = {}) => ({ key: trackKey(title, artist), title, artists: [artist], album: '', image: null, isrc: null, spotifyId: null, ...extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const DEEZER_NONE = { parseLink: async () => null, profile: async () => ({}), collection: async () => ({}), tracks: async () => [], artistTracks: async () => [] };
+
+// ---------------------------------------------------------------- unit
+
+console.log('blend + parsing');
+
+await test('cleanTitle strips feat/remaster suffixes', () => {
+  assert.equal(cleanTitle('Song (feat. Someone)'), 'Song');
+  assert.equal(cleanTitle('Song - 2011 Remaster'), 'Song');
+  assert.equal(cleanTitle('Song - Live at Wembley'), 'Song');
+  assert.equal(cleanTitle('Bad Guy'), 'Bad Guy');
+  assert.equal(cleanTitle('Get Lucky (Radio Edit - feat. Pharrell Williams and Nile Rodgers)'), 'Get Lucky');
+  assert.equal(cleanTitle('Hold On (Remastered 2009)'), 'Hold On');
+  assert.equal(cleanTitle('Flower In A Hurricane (feat. Tame Impala) [From GTAVI: Original Score]'), 'Flower In A Hurricane');
+  assert.equal(cleanTitle('Let It Go (From "Frozen")'), 'Let It Go');
+  assert.equal(cleanTitle('(I Can’t Get No) Satisfaction'), '(I Can’t Get No) Satisfaction');
+});
+
+await test('normalizes both Spotify playlist item shapes, skips episodes/local', () => {
+  const t = { type: 'track', id: 'x1', name: 'Hello', artists: [{ name: 'Adele' }], album: { name: '25', images: [{ url: 'u' }] }, external_ids: { isrc: 'GBBKS1500214' } };
+  assert.equal(normalizeSpotifyTrack(t).isrc, 'GBBKS1500214');
+  assert.equal(normalizeSpotifyTrack({ ...t, type: 'episode' }), null);
+  assert.equal(normalizeSpotifyTrack({ ...t, is_local: true }), null);
+  assert.equal(normalizeSpotifyTrack(null), null);
+  const noIsrc = { ...t };
+  delete noIsrc.external_ids;
+  assert.equal(normalizeSpotifyTrack(noIsrc).isrc, null);
+});
+
+await test('reads song links copied from the Spotify app', () => {
+  const pasted = [
+    'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=abc',
+    'https://open.spotify.com/intl-fr/track/0VjIjW4GlUZAMYd2vXMi3b',
+    'spotify:track:7qiZfU4dY1lWllzX7mPBI3',
+    'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT', // duplicate
+    'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M', // not a song
+  ].join('\r\n');
+  assert.deepEqual(extractTrackIds(pasted), ['4cOdK2wGLETKBW3PvgPWqT', '0VjIjW4GlUZAMYd2vXMi3b', '7qiZfU4dY1lWllzX7mPBI3']);
+  assert.deepEqual(extractTrackIds('hello'), []);
+});
+
+await test('looks pasted songs up one by one when the batch endpoint is refused', async () => {
+  const client = new SpotifyClient({ accessToken: 'x', expiresAt: Date.now() + 1e6 }, 'id');
+  const calls = [];
+  client.get = async (url) => {
+    calls.push(url);
+    if (url.startsWith('/tracks?')) throw Object.assign(new Error('403'), { status: 403 });
+    const id = url.split('/').pop();
+    if (id === 'B'.repeat(22)) throw Object.assign(new Error('404'), { status: 404 });
+    return { type: 'track', id, name: `Song ${id[0]}`, artists: [{ name: 'Band' }], album: { name: 'LP', images: [] } };
+  };
+  const out = await client.tracksByIds(['A'.repeat(22), 'B'.repeat(22), 'C'.repeat(22), 'bad id']);
+  assert.deepEqual(out.map((t) => t.title).sort(), ['Song A', 'Song C']);
+  assert.equal(calls.filter((u) => u.startsWith('/tracks/')).length, 3, 'invalid ids are never requested');
+});
+
+await test('blend dedupes across libraries and records owners', () => {
+  const { pool } = blend([
+    { playerId: 'a', tracks: [T('Hello', 'Adele'), T('Halo', 'Beyoncé')] },
+    { playerId: 'b', tracks: [T('Hello - Remastered 2020', 'Adele'), T('Yellow', 'Coldplay')] },
+  ]);
+  assert.equal(pool.length, 3);
+  assert.deepEqual(pool.find((t) => t.title === 'Hello').owners, ['a', 'b']);
+});
+
+await test('blend gives each contributor an equal share', () => {
+  const big = Array.from({ length: 300 }, (_, i) => T(`Big ${i}`, `Artist ${i}`));
+  const small = Array.from({ length: 10 }, (_, i) => T(`Small ${i}`, `Other ${i}`));
+  const { order } = blend([{ playerId: 'big', tracks: big }, { playerId: 'small', tracks: small }], { preferShared: false });
+  const first10 = order.slice(0, 10);
+  assert.equal(first10.filter((t) => t.owners.includes('small')).length, 5);
+  assert.equal(order.length, 310);
+});
+
+await test('shared songs come first, capped', () => {
+  const shared = Array.from({ length: 8 }, (_, i) => T(`Shared ${i}`, 'Band'));
+  const a = [...shared, ...Array.from({ length: 20 }, (_, i) => T(`A ${i}`, 'A'))];
+  const b = [...shared, ...Array.from({ length: 20 }, (_, i) => T(`B ${i}`, 'B'))];
+  const { order } = blend([{ playerId: 'a', tracks: a }, { playerId: 'b', tracks: b }], { preferShared: true, maxShared: 5 });
+  assert.ok(order.slice(0, 5).every((t) => t.owners.length === 2));
+  assert.equal(new Set(order.map((t) => t.key)).size, order.length, 'no duplicates');
+});
+
+console.log('balanced picking');
+
+const lib = (owner, n, extra = []) => [...Array.from({ length: n }, (_, i) => T(`${owner} song ${i}`, `${owner} artist ${i}`)), ...extra];
+const common = Array.from({ length: 30 }, (_, i) => T(`Common ${i}`, `Band ${i}`));
+const countBy = (picked, f) => picked.reduce((m, t) => ((m[f(t)] = (m[f(t)] || 0) + 1), m), {});
+const yes = async () => ({});
+
+await test('2000 songs vs 70 songs: 5 rounds each out of 10, own songs first', async () => {
+  for (let run = 0; run < 20; run++) {
+    const { picked } = await pickBalanced(
+      [{ playerId: 'me', tracks: lib('me', 2000, common) }, { playerId: 'friend', tracks: lib('friend', 40, common) }],
+      { want: 10, isPlayable: yes },
+    );
+    assert.equal(picked.length, 10);
+    assert.deepEqual(countBy(picked, (t) => t.drawnFor), { me: 5, friend: 5 });
+    assert.ok(picked.every((t) => t.owners.length === 1), 'nobody needed songs in common');
+    assert.equal(new Set(picked.map((t) => t.key)).size, 10);
+  }
+});
+
+await test('rounds come mixed, not grouped by player', async () => {
+  let grouped = 0;
+  for (let run = 0; run < 30; run++) {
+    const { picked } = await pickBalanced([{ playerId: 'a', tracks: lib('a', 50) }, { playerId: 'b', tracks: lib('b', 50) }], { want: 10, isPlayable: yes });
+    const seq = picked.map((t) => t.drawnFor).join('');
+    if (/^(a{5}b{5}|b{5}a{5})$/.test(seq)) grouped++;
+  }
+  assert.ok(grouped < 3, `grouped ${grouped}/30 times`);
+});
+
+await test('odd split: 3 players, 10 rounds → 3, 3, 4', async () => {
+  const { picked } = await pickBalanced(['a', 'b', 'c'].map((id) => ({ playerId: id, tracks: lib(id, 30) })), { want: 10, isPlayable: yes });
+  assert.deepEqual(Object.values(countBy(picked, (t) => t.drawnFor)).sort(), [3, 3, 4]);
+});
+
+await test('songs without a clip are skipped but the split holds', async () => {
+  // half of the friend's songs have no clip
+  const isPlayable = async (t) => (t.title.startsWith('friend') && Number(t.title.split(' ')[2]) % 2 ? null : {});
+  const { picked } = await pickBalanced([{ playerId: 'me', tracks: lib('me', 500) }, { playerId: 'friend', tracks: lib('friend', 70) }], { want: 10, isPlayable });
+  assert.deepEqual(countBy(picked, (t) => t.drawnFor), { me: 5, friend: 5 });
+});
+
+await test('a player with too few playable songs hands their rounds to the others', async () => {
+  const { picked } = await pickBalanced([{ playerId: 'me', tracks: lib('me', 500) }, { playerId: 'friend', tracks: lib('friend', 2) }], { want: 10, isPlayable: yes });
+  assert.equal(picked.length, 10);
+  assert.deepEqual(countBy(picked, (t) => t.drawnFor), { me: 8, friend: 2 });
+});
+
+await test('"songs in common first" stays at most 20% of the game', async () => {
+  for (let run = 0; run < 10; run++) {
+    const { picked } = await pickBalanced(
+      [{ playerId: 'me', tracks: lib('me', 200, common) }, { playerId: 'friend', tracks: lib('friend', 40, common) }],
+      { want: 10, preferShared: true, isPlayable: yes },
+    );
+    assert.equal(picked.filter((t) => t.owners.length > 1).length, 2);
+    assert.deepEqual(countBy(picked, (t) => t.drawnFor), { me: 5, friend: 5 });
+  }
+});
+
+function pagedSpotify(total) {
+  const client = new SpotifyClient({ accessToken: 'x', expiresAt: Date.now() + 1e6 }, 'id');
+  client.asked = [];
+  client.get = async (url) => {
+    const offset = Number(url.match(/offset=(\d+)/)?.[1] || 0);
+    client.asked.push(offset);
+    const n = Math.max(0, Math.min(50, total - offset));
+    const items = Array.from({ length: n }, (_, i) => ({ track: { type: 'track', id: `t${offset + i}`, name: `Song ${offset + i}`, artists: [{ name: 'X' }] } }));
+    return { items, total, limit: 50, next: offset + 50 < total ? 'next' : null };
+  };
+  return client;
+}
+
+await test('big Spotify lists: 2 random pages from anywhere, not the whole list', async () => {
+  let deep = 0;
+  for (let run = 0; run < 20; run++) {
+    const client = pagedSpotify(2000);
+    const out = await client.playlistTracks('p', 2000);
+    assert.equal(client.asked.length, 2, 'two requests only');
+    assert.equal(out.length, 100);
+    if (Math.max(...client.asked) >= 500) deep++;
+  }
+  assert.ok(deep >= 10, 'pages come from all over the list');
+  const small = pagedSpotify(70);
+  assert.equal((await small.liked(70)).length, 70, 'a 70-song list is read whole (2 pages)');
+  const unknown = pagedSpotify(300);
+  assert.equal((await unknown.liked(undefined)).length, 100, 'size unknown: first page tells it');
+});
+
+await test('“too many requests” fails fast instead of stalling the game', async () => {
+  const client = new SpotifyClient({ accessToken: 'x', expiresAt: Date.now() + 1e6 }, 'id');
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('{}', { status: 429, headers: { 'retry-after': '30' } });
+  const t0 = Date.now();
+  try {
+    await assert.rejects(client.get('/me'), (e) => e.status === 429);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.ok(Date.now() - t0 < 1000, 'no 30-second wait');
+});
+
+console.log('wrong answers');
+
+const wrongOnes = (choices) => choices.filter((c) => !c.correct);
+
+await test('same album first, then same artist, from the libraries', () => {
+  const answer = T('One More Time', 'Daft Punk', { album: 'Discovery' });
+  const pool = [
+    answer,
+    T('Digital Love', 'Daft Punk', { album: 'Discovery' }),
+    T('Aerodynamic', 'Daft Punk', { album: 'Discovery' }),
+    T('Around the World', 'Daft Punk', { album: 'Homework' }),
+    T('Da Funk', 'Daft Punk', { album: 'Homework' }),
+    ...lib('other', 50),
+  ];
+  for (let run = 0; run < 20; run++) {
+    const wrong = wrongOnes(makeChoices(answer, pool));
+    assert.equal(wrong.length, 3);
+    assert.ok(wrong.every((c) => c.artist === 'Daft Punk'), 'all by the same artist');
+    const titles = wrong.map((c) => c.title);
+    assert.ok(titles.includes('Digital Love') && titles.includes('Aerodynamic'), 'both album mates are used');
+  }
+});
+
+await test('then the artist’s other songs that nobody has', () => {
+  const answer = T('Rolling in the Deep', 'Adele', { album: '21' });
+  const artistSongs = [T('Rolling in the Deep (Live)', 'Adele'), T('Hello', 'Adele'), T('Skyfall', 'Adele'), T('Someone Like You', 'Adele'), T('Easy On Me', 'Adele')];
+  const pool = [answer, T('Set Fire to the Rain', 'Adele', { album: '21' }), ...lib('other', 50)];
+  for (let run = 0; run < 20; run++) {
+    const wrong = wrongOnes(makeChoices(answer, pool, artistSongs));
+    assert.ok(wrong.every((c) => c.artist === 'Adele'));
+    assert.ok(wrong.some((c) => c.title === 'Set Fire to the Rain'), 'the library song comes first');
+    assert.ok(!wrong.some((c) => /Rolling in the Deep/.test(c.title)), 'never another version of the answer');
+  }
+});
+
+await test('falls back to other artists only when the artist has nothing else', () => {
+  const answer = T('Lonely Song', 'One Hit Wonder');
+  const wrong = wrongOnes(makeChoices(answer, [answer, ...lib('other', 20)], []));
+  assert.equal(wrong.length, 3);
+  assert.equal(new Set(wrong.map((c) => c.title)).size, 3);
+});
+
+await test('finds an artist’s songs on Deezer, by song id or by name', async () => {
+  const byId = await artistTracks({ artists: ['Daft Punk'], deezerId: 3135553 });
+  assert.ok(byId.length >= 20 && byId.every((t) => t.artists[0] === 'Daft Punk'));
+  const byName = await artistTracks({ artists: ['Coldplay'] });
+  assert.ok(byName.length >= 20 && byName.every((t) => t.artists[0] === 'Coldplay'));
+  assert.deepEqual(await artistTracks({ artists: ['Qzxv Nobody Band 9431'] }), []);
+});
+
+console.log('Japanese artist names');
+
+await test('kana-only names are romanized; kanji is left to MusicBrainz', () => {
+  assert.equal(romanizeKana('あいみょん'), 'Aimyon');
+  assert.equal(romanizeKana('ヨルシカ'), 'Yorushika');
+  assert.equal(romanizeKana('がっこう'), 'Gakkou');
+  assert.equal(romanizeKana('しゃちょう'), 'Shachou');
+  assert.equal(romanizeKana('きゃりーぱみゅぱみゅ'), 'Kyariipamyupamyu');
+  assert.equal(romanizeKana('米津玄師'), null);
+  assert.ok(isJapanese('藤井風') && isJapanese('ヨルシカ') && !isJapanese('YOASOBI') && !isJapanese('Beyoncé'));
+});
+
+await test('MusicBrainz gives the English name (real look-up)', async () => {
+  assert.match(await toEnglish('藤井風'), /^(Fujii Kaze|Kaze Fujii)$/);
+  assert.equal(await toEnglish('Daft Punk'), 'Daft Punk', 'non-Japanese names are left alone');
+});
+
+await test('a game shows Japanese artists in English, in choices, reveal and tracklist', async () => {
+  const jp = (title, artist) => T(title, artist, { spotifyId: `${title}${artist}`.padEnd(22, 'x').slice(0, 22) });
+  const libA = [jp('Lemon', '米津玄師'), jp('Kick Back', '米津玄師'), jp('Shinunoga E-Wa', '藤井風'), jp('Marigold', 'あいみょん'), jp('Yellow', 'Coldplay')];
+  const english = { 米津玄師: 'Kenshi Yonezu', 藤井風: 'Fujii Kaze', あいみょん: 'Aimyon' };
+  const room = new Room('JP01', {
+    emit: () => {},
+    spotifyFor: () => ({ liked: async () => libA, playlistTracks: async () => [] }),
+    deezer: { ...DEEZER_NONE },
+    toEnglish: async (n) => english[n] || n,
+  });
+  room.join({ id: 'a', name: 'A', spotify: true }, 'a');
+  room.setAudio('a', 'spotify');
+  room.setSources('a', { liked: true, likedTotal: 5, playlists: [] });
+  room.setSettings('a', { rounds: 5 });
+  await room.start('a');
+  assert.equal(room.state, 'playing', room.notice || '');
+  const shown = room.game.rounds.flatMap((r) => [...r.track.artists, ...r.choices.map((c) => c.artist)]);
+  assert.ok(!shown.some(isJapanese), shown.join(' / '));
+  assert.ok(shown.includes('Kenshi Yonezu') && shown.includes('Aimyon'));
+  room.destroy();
+});
+
+// ---------------------------------------------------------------- clips
+
+console.log('deezer');
+
+await test('resolves a clip by ISRC', async () => {
+  const hit = await resolvePreview(T('Blinding Lights', 'The Weeknd', { isrc: 'USUG11904206' }));
+  assert.ok(hit?.preview?.startsWith('https://'), 'got preview');
+});
+
+await test('resolves a clip by artist + title when there is no ISRC', async () => {
+  const hit = await resolvePreview(T('Rolling in the Deep', 'Adele'));
+  assert.ok(hit?.preview, 'got preview');
+});
+
+await test('returns null for a song that does not exist', async () => {
+  assert.equal(await resolvePreview(T('Zxqv Nonexistent Tune 9431', 'Nobody Qwerty')), null);
+});
+
+await test('reads Deezer links (profile, playlist, album, localized)', async () => {
+  assert.deepEqual(await parseDeezerLink('https://www.deezer.com/fr/profile/5'), { kind: 'profile', id: '5' });
+  assert.deepEqual(await parseDeezerLink('look https://deezer.com/playlist/1109890291?utm_source=x'), { kind: 'playlist', id: '1109890291' });
+  assert.deepEqual(await parseDeezerLink('https://www.deezer.com/en-gb/album/302127'), { kind: 'album', id: '302127' });
+  assert.equal(await parseDeezerLink('https://example.com/playlist/1'), null);
+});
+
+await test('reads a Deezer profile: Loved tracks first, public playlists', async () => {
+  const res = await deezerProfile('5');
+  assert.equal(res.profile.id, '5');
+  assert.ok(res.playlists.length > 1);
+  assert.equal(res.playlists[0].loved, true);
+  assert.equal(res.playlists[0].name, 'Loved tracks');
+  assert.ok((await deezerProfile('1')).error, 'missing profile gives a message');
+});
+
+await test('pages through a Deezer playlist and album', async () => {
+  const pl = await deezerCollectionTracks('playlist', '1109890291', { max: 150 });
+  assert.equal(pl.length, 100, 'Top France has 100 songs');
+  assert.ok(pl.every((t) => t.deezerId && t.title && t.artists[0]));
+  const album = await deezerCollectionTracks('album', '302127', { image: 'https://img/cover.jpg' });
+  assert.ok(album.length >= 10);
+  assert.equal(album[0].image, 'https://img/cover.jpg', 'album tracks get the album cover');
+});
+
+await test('songs listed without a clip get one from their Deezer id', async () => {
+  const fav = (await deezerCollectionTracks('playlist', '181356951', { max: 3 }))[0]; // a Loved tracks playlist
+  const hit = await resolvePreview({ ...fav, preview: null });
+  assert.ok(hit?.preview?.startsWith('https://'));
+  assert.equal(hit.deezerId, fav.deezerId);
+});
+
+// ---------------------------------------------------------------- room with fake Spotify libraries
+
+console.log('room (blended Spotify libraries)');
+
+await test('blends two players’ libraries into a full game', async () => {
+  const libs = {
+    p1: [T('Rolling in the Deep', 'Adele'), T('Halo', 'Beyoncé'), T('Yellow', 'Coldplay'), T('Toxic', 'Britney Spears'), T('Umbrella', 'Rihanna')],
+    p2: [T('Yellow', 'Coldplay'), T('Mr. Brightside', 'The Killers'), T('Seven Nation Army', 'The White Stripes'), T('Hey Ya!', 'Outkast'), T('Uptown Funk', 'Mark Ronson')],
+  };
+  const fakeClient = (pid) => ({ liked: async () => libs[pid], playlistTracks: async () => [] });
+  const states = { p1: [], p2: [] };
+  const room = new Room('TEST', {
+    emit: (sid, ev, data) => states[sid]?.push(data),
+    spotifyFor: (pid) => fakeClient(pid),
+  });
+  room.join({ id: 'p1', name: 'Ana', spotify: true }, 'p1');
+  room.join({ id: 'p2', name: 'Ben', spotify: true }, 'p2');
+  room.setSources('p1', { liked: true, likedTotal: 5, playlists: [] });
+  room.setSources('p2', { liked: true, likedTotal: 5, playlists: [] });
+  room.setSettings('p1', { rounds: 5, roundTime: 10, preferShared: true });
+  room.setSettings('p2', { rounds: 20 }); // non-host: ignored
+  assert.equal(room.settings.rounds, 5);
+
+  await room.start('p1');
+  assert.equal(room.state, 'playing', room.notice || '');
+  const rounds = room.game.rounds;
+  assert.equal(rounds.length, 5);
+  assert.ok(rounds.some((r) => r.track.title === 'Yellow' && r.owners.length === 2), 'shared song picked first');
+  for (const r of rounds) {
+    assert.equal(r.choices.length, 4);
+    assert.equal(r.choices.filter((c) => c.correct).length, 1);
+    assert.ok(r.track.preview);
+  }
+  // nothing secret leaks before the reveal
+  const v = room.view('p1');
+  assert.equal(v.game.phase, 'countdown');
+  assert.ok(v.game.choices.every((c) => !('correct' in c)));
+  room.destroy();
+});
+
+console.log('room (audio modes)');
+
+function audioRoom(libs, audio, searchTrack = async () => null) {
+  const room = new Room('AUD1', {
+    emit: () => {},
+    spotifyFor: (pid) => ({ liked: async () => libs[pid] || [], playlistTracks: async () => [], searchTrack }),
+  });
+  for (const pid of Object.keys(audio)) {
+    room.join({ id: pid, name: pid, spotify: true }, pid);
+    room.setAudio(pid, audio[pid]);
+    if (libs[pid]) room.setSources(pid, { liked: true, likedTotal: libs[pid].length, playlists: [] });
+  }
+  room.setSettings(Object.keys(audio)[0], { rounds: 5, roundTime: 15 });
+  return room;
+}
+// Songs that exist on Spotify (they have ids) but have no Deezer clip.
+const spotifyOnly = (owner) => Array.from({ length: 6 }, (_, i) =>
+  T(`Qzxv Unreleased ${owner} ${i}`, `Nobody ${owner} ${i}`, { spotifyId: `sp${owner}${i}`, durationMs: 200_000 }));
+
+await test('everyone on Spotify: songs without a clip still play, mid-song start positions', async () => {
+  const room = audioRoom({ a: spotifyOnly('a'), b: spotifyOnly('b') }, { a: 'spotify', b: 'spotify' });
+  await room.start('a');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.equal(room.game.rounds.length, 5);
+  const v = room.view('a');
+  assert.match(v.game.spotifyUri, /^spotify:track:sp/);
+  assert.equal(v.game.audio, null, 'no clip exists, Spotify only');
+  const pos = room.game.rounds[0].positionMs;
+  assert.ok(pos >= 50_000 && pos <= 90_000, `mid-song position (25–45% of 200 s), got ${pos}`);
+  room.destroy();
+});
+
+await test('someone on clips: only songs with a clip are used', async () => {
+  const real = [T('Rolling in the Deep', 'Adele', { spotifyId: 'x1' }), T('Yellow', 'Coldplay', { spotifyId: 'x2' }), T('Halo', 'Beyoncé', { spotifyId: 'x3' })];
+  const room = audioRoom({ a: [...spotifyOnly('a'), ...real] }, { a: 'spotify', b: 'clips' });
+  await room.start('a');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.equal(room.game.rounds.length, 3);
+  assert.ok(room.game.rounds.every((r) => r.track.preview && r.track.spotifyId));
+  assert.ok(room.game.warnings.some((w) => /Only found 3/.test(w)));
+  room.destroy();
+});
+
+await test('Top Charts songs get a Spotify id for full playback', async () => {
+  let searched = 0;
+  const room = audioRoom({}, { a: 'spotify' }, async () => ({ spotifyId: `found${++searched}`, durationMs: 180_000 }));
+  room.setSettings('a', { charts: true, startAt: 'intro' });
+  await room.start('a');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.ok(room.game.rounds.every((r) => r.track.spotifyId?.startsWith('found')));
+  assert.equal(room.game.rounds[0].positionMs, 0, 'intro setting starts at 0');
+  room.destroy();
+});
+
+const PASTE_SONGS = { ['a'.repeat(22)]: ['Rolling in the Deep', 'Adele'], ['b'.repeat(22)]: ['Yellow', 'Coldplay'], ['c'.repeat(22)]: ['Halo', 'Beyoncé'], ['d'.repeat(22)]: ['Toxic', 'Britney Spears'] };
+const PASTE_LINKS = Object.keys(PASTE_SONGS).map((id) => `https://open.spotify.com/track/${id}`).join('\n');
+const fromIds = (ids) => ids.filter((id) => PASTE_SONGS[id]).map((id) => T(PASTE_SONGS[id][0], PASTE_SONGS[id][1], { spotifyId: id }));
+
+await test('pasted songs are looked up with the host’s Spotify login, and join the blend', async () => {
+  let lookups = 0;
+  let publicLookups = 0;
+  const client = {
+    liked: async () => [T('Mr. Brightside', 'The Killers', { spotifyId: 'k1' }), T('Hey Ya!', 'Outkast', { spotifyId: 'k2' })],
+    playlistTracks: async () => [],
+    tracksByIds: async (ids) => (lookups++, fromIds(ids)),
+  };
+  const room = new Room('PST1', {
+    emit: () => {},
+    spotifyFor: (pid) => (pid === 'host' ? client : null),
+    publicLookup: async () => (publicLookups++, []),
+  });
+  room.join({ id: 'host', name: 'Host', spotify: true }, 'host');
+  room.join({ id: 'guest', name: 'Gus', spotify: false }, 'guest');
+  assert.deepEqual(room.addPasted('guest', PASTE_LINKS), { ok: true, added: 4, total: 4 });
+  assert.equal(room.addPasted('guest', 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M').ok, false);
+  await sleep(50);
+  assert.equal(room.players.get('guest').pasted.status, 'ready');
+  assert.equal(publicLookups, 0, 'no fallback needed');
+  room.setSources('host', { liked: true, likedTotal: 2, playlists: [] });
+  room.setSettings('host', { rounds: 5 });
+  await room.start('host');
+  assert.equal(room.state, 'playing', room.notice || '');
+  const owners = new Set(room.game.rounds.flatMap((r) => r.owners));
+  assert.ok(owners.has('guest') && owners.has('host'));
+  assert.equal(lookups, 1);
+  room.destroy();
+});
+
+await test('pasted songs: Spotify over its limit → public look-up instead; both failing → the real reason', async () => {
+  const tooMany = { tracksByIds: async () => { throw Object.assign(new Error('429'), { status: 429 }); } };
+  const ok = new Room('PST2', { emit: () => {}, spotifyFor: () => tooMany, publicLookup: async (ids) => fromIds(ids) });
+  ok.join({ id: 'host', name: 'Host', spotify: true }, 'host');
+  ok.join({ id: 'guest', name: 'Gus', spotify: false }, 'guest');
+  ok.addPasted('guest', PASTE_LINKS);
+  await sleep(50);
+  assert.equal(ok.players.get('guest').pasted.status, 'ready');
+  assert.equal(ok.players.get('guest').pasted.tracks.length, 4);
+  ok.destroy();
+
+  const bad = new Room('PST3', { emit: () => {}, spotifyFor: () => tooMany, publicLookup: async () => [] });
+  bad.join({ id: 'host', name: 'Host', spotify: true }, 'host');
+  bad.join({ id: 'guest', name: 'Gus', spotify: false }, 'guest');
+  bad.addPasted('guest', PASTE_LINKS);
+  await sleep(50);
+  const pasted = bad.view('guest').players.find((p) => p.id === 'guest').pasted;
+  assert.equal(pasted.status, 'error');
+  assert.match(pasted.reason, /too many requests/);
+  bad.setSettings('host', { rounds: 5, charts: true });
+  await bad.start('host');
+  assert.ok(bad.game.warnings.some((w) => /Gus’s music couldn’t be read \(pasted songs: Spotify says too many requests/.test(w)), bad.game.warnings.join(' / '));
+  bad.destroy();
+});
+
+await test('no Spotify login in the room at all: pasted songs still work', async () => {
+  const room = new Room('PST4', { emit: () => {}, spotifyFor: () => null, publicLookup: async (ids) => fromIds(ids) });
+  room.join({ id: 'guest', name: 'Gus', spotify: false }, 'guest');
+  room.addPasted('guest', PASTE_LINKS);
+  await sleep(50);
+  assert.equal(room.players.get('guest').pasted.status, 'ready');
+  room.destroy();
+});
+
+await test('real public look-up: Spotify song links → title, artist and clip without any login', async () => {
+  const found = await lookupSpotifyIdsPublicly(['4cOdK2wGLETKBW3PvgPWqT', '0VjIjW4GlUZAMYd2vXMi3b', 'zzzzzzzzzzzzzzzzzzzzzz']);
+  const byId = Object.fromEntries(found.map((t) => [t.spotifyId, t]));
+  assert.equal(byId['4cOdK2wGLETKBW3PvgPWqT']?.artists[0], 'Rick Astley');
+  assert.equal(byId['0VjIjW4GlUZAMYd2vXMi3b']?.artists[0], 'The Weeknd');
+  assert.equal(byId['4cOdK2wGLETKBW3PvgPWqT']?.title, 'Never Gonna Give You Up');
+  assert.equal(byId['0VjIjW4GlUZAMYd2vXMi3b']?.title, 'Blinding Lights');
+  assert.ok(found.every((t) => t.deezerId && t.preview && t.image), 'clips found on Deezer by artist + title');
+  assert.equal(found.length, 2, 'unknown ids are skipped');
+});
+
+await test('Deezer: profile link adds Loved tracks, playlists toggle, songs reach the game', async () => {
+  const fakeDeezer = {
+    parseLink: parseDeezerLink,
+    profile: async () => ({
+      profile: { id: '42', name: 'Dee', image: null },
+      playlists: [
+        { id: '900', kind: 'playlist', name: 'Loved tracks', total: 3, image: null, loved: true },
+        { id: '901', kind: 'playlist', name: 'Road trip', total: 2, image: null, loved: false },
+      ],
+    }),
+    collection: async (kind, id) => ({ id, kind, name: 'Discovery', total: 14, image: null, loved: false }),
+    tracks: async (kind, id) =>
+      ({
+        900: [T('Rolling in the Deep', 'Adele'), T('Yellow', 'Coldplay'), T('Halo', 'Beyoncé')],
+        901: [T('Toxic', 'Britney Spears'), T('Umbrella', 'Rihanna')],
+      })[id] || [],
+  };
+  const room = new Room('DZR1', { emit: () => {}, spotifyFor: () => null, deezer: fakeDeezer });
+  room.join({ id: 'dee', name: 'Dee', spotify: false }, 'dee');
+  assert.equal((await room.addDeezer('dee', 'https://www.deezer.com/track/3135553')).ok, false, 'single songs are refused');
+  const res = await room.addDeezer('dee', 'https://www.deezer.com/fr/profile/42');
+  assert.equal(res.ok, true);
+  assert.deepEqual(room.players.get('dee').deezer.picks.map((x) => x.id), ['900'], 'Loved tracks picked by default');
+  room.toggleDeezer('dee', '901');
+  room.toggleDeezer('dee', 'nope'); // not on the profile: ignored
+  assert.deepEqual(room.players.get('dee').deezer.picks.map((x) => x.id), ['900', '901']);
+  await room.addDeezer('dee', 'https://www.deezer.com/album/302127');
+  const v = room.view('dee').players[0];
+  assert.equal(v.deezer.picks.length, 3);
+  assert.ok(v.deezer.available, 'you see your own list');
+  assert.equal(v.estimate, 3 + 2 + 14);
+  room.toggleDeezer('dee', '302127'); // album removed again
+  room.setSettings('dee', { rounds: 5 });
+  await room.start('dee');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.ok(room.game.rounds.every((r) => r.owners.includes('dee')));
+  room.destroy();
+});
+
+function threePlayerRoom(friendBFails) {
+  const songs = (owner, n) => lib(owner, n).map((t) => ({ ...t, spotifyId: t.key.slice(0, 22) }));
+  const libs = { me: songs('me', 2000), a: songs('a', 1000), b: songs('b', 1000) };
+  const calls = [];
+  const client = (pid) => ({
+    liked: async () => { calls.push(pid); return shuffle(libs[pid]).slice(0, 100); },
+    playlistTracks: async () => {
+      calls.push(pid);
+      if (pid === 'b' && friendBFails) throw Object.assign(new Error('429'), { status: 429 });
+      return shuffle(libs[pid]).slice(0, 100);
+    },
+  });
+  const room = new Room('MIX3', { emit: () => {}, spotifyFor: client, deezer: { ...DEEZER_NONE } });
+  for (const id of ['me', 'a', 'b']) {
+    room.join({ id, name: id.toUpperCase(), spotify: true }, id);
+    room.setAudio(id, 'spotify'); // full songs: no clip lookups needed
+  }
+  room.setSources('me', { liked: false, playlists: [{ id: 'pm', name: 'Mine', total: 2000 }] });
+  room.setSources('a', { liked: true, likedTotal: 1000, playlists: [] });
+  room.setSources('b', { liked: false, playlists: [{ id: 'pb', name: 'Bs', total: 1000 }] });
+  room.setSettings('me', { rounds: 10 });
+  return { room, calls };
+}
+
+await test('3 players (2000 / 1000 / 1000 songs): 4-3-3 rounds, quickly', async () => {
+  const { room } = threePlayerRoom(false);
+  const t0 = Date.now();
+  await room.start('me');
+  assert.equal(room.state, 'playing', room.notice || '');
+  const split = Object.fromEntries(room.game.mix.map((m) => [m.name, m.rounds]));
+  assert.deepEqual(Object.values(split).sort(), [3, 3, 4]);
+  assert.ok(room.game.rounds.every((r) => r.owners.length === 1));
+  assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
+  assert.equal(room.view('me').mix.length, 3, 'players see the split');
+  room.destroy();
+});
+
+await test('a friend whose Spotify refuses: loud warning, game goes on', async () => {
+  const { room } = threePlayerRoom(true);
+  await room.start('me');
+  assert.equal(room.state, 'playing', room.notice || '');
+  const split = Object.fromEntries(room.game.mix.map((m) => [m.name, m.rounds]));
+  assert.equal(split.B, 0);
+  assert.equal(split.ME + split.A, 10);
+  assert.ok(room.game.warnings.some((w) => w.startsWith('⚠ B’s music couldn’t be read') && /too many requests/.test(w)), room.game.warnings.join(' / '));
+  room.destroy();
+});
+
+await test('host removes a player in the lobby: gone with their songs, can’t be removed by others', () => {
+  const room = new Room('KCK1', { emit: () => {}, spotifyFor: () => null, publicLookup: async (ids) => fromIds(ids) });
+  room.join({ id: 'host', name: 'Host', spotify: false }, 'host');
+  room.join({ id: 'eve', name: 'Eve', spotify: false }, 'eve');
+  room.join({ id: 'bob', name: 'Bob', spotify: false }, 'bob');
+  room.addPasted('eve', PASTE_LINKS);
+  assert.equal(room.kick('bob', 'eve'), null, 'only the host can remove');
+  assert.equal(room.kick('host', 'host'), null, 'the host can’t remove themself');
+  assert.deepEqual(room.kick('host', 'eve'), ['eve'], 'returns their sockets to disconnect');
+  assert.ok(!room.players.has('eve'));
+  assert.ok(room.banned.has('eve'));
+  assert.ok(!room.view('host').players.some((p) => p.id === 'eve'));
+  room.destroy();
+});
+
+await test('host removes a player mid-game: their upcoming rounds are dropped', async () => {
+  const { room } = threePlayerRoom(false);
+  await room.start('me');
+  const g = room.game;
+  const before = g.rounds.length;
+  const current = g.rounds[0];
+  const theirLater = g.rounds.slice(1).filter((r) => r.track.drawnFor === 'b').length;
+  room.kick('me', 'b');
+  assert.equal(g.rounds[0], current, 'the round on screen stays');
+  assert.equal(g.rounds.length, before - theirLater);
+  assert.ok(g.rounds.slice(1).every((r) => r.track.drawnFor !== 'b'), 'no more songs from B');
+  assert.ok(!g.mix.some((m) => m.name === 'B'));
+  assert.ok(!room.view('me').players.some((p) => p.id === 'b'));
+  room.destroy();
+});
+
+await test('a player without Spotify cannot claim full-song playback', () => {
+  const room = new Room('AUD2', { emit: () => {}, spotifyFor: () => null });
+  room.join({ id: 'g', name: 'Guest', spotify: false }, 'g');
+  room.setAudio('g', 'spotify');
+  assert.equal(room.players.get('g').audio, 'clips');
+  room.destroy();
+});
+
+// ---------------------------------------------------------------- full multiplayer over sockets
+
+console.log('server (two players over Socket.IO, Top Charts)');
+
+const PORT = 3099;
+const env = { ...process.env, PORT: String(PORT), BASE_URL: `http://127.0.0.1:${PORT}`, SPOTIFY_CLIENT_ID: '', EARWORM_FAST_TIMERS: '1' };
+const server = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+let serverLog = '';
+server.stdout.on('data', (d) => (serverLog += d));
+server.stderr.on('data', (d) => (serverLog += d));
+for (let i = 0; i < 50 && !serverLog.includes('running'); i++) await sleep(100);
+
+async function client() {
+  const res = await fetch(`http://127.0.0.1:${PORT}/api/me`);
+  const cookie = res.headers.get('set-cookie').split(';')[0];
+  const me = await res.json();
+  const sock = connect(`http://127.0.0.1:${PORT}`, { extraHeaders: { cookie }, transports: ['websocket'] });
+  const c = { sock, me, cookie, state: null, waiters: [] };
+  sock.on('room:state', (s) => {
+    c.state = s;
+    c.waiters = c.waiters.filter((w) => !w(s));
+  });
+  return c;
+}
+const until = (c, pred, ms = 30000) =>
+  new Promise((resolve, reject) => {
+    if (c.state && pred(c.state)) return resolve(c.state);
+    const t = setTimeout(() => reject(new Error(`timed out; last state ${c.state?.state}/${c.state?.game?.phase}`)), ms);
+    c.waiters.push((s) => (pred(s) ? (clearTimeout(t), resolve(s), true) : false));
+  });
+const emit = (c, ev, data) => new Promise((r) => c.sock.emit(ev, data, r));
+
+await test('pages and api respond', async () => {
+  assert.equal((await fetch(`http://127.0.0.1:${PORT}/`)).status, 200);
+  assert.equal((await fetch(`http://127.0.0.1:${PORT}/r/ABCD`)).status, 200);
+  assert.equal((await fetch(`http://127.0.0.1:${PORT}/app.js`)).status, 200);
+  const me = await (await fetch(`http://127.0.0.1:${PORT}/api/me`)).json();
+  assert.equal(me.spotifyConfigured, false);
+  assert.equal((await fetch(`http://127.0.0.1:${PORT}/api/library`)).status, 401);
+  assert.equal((await fetch(`http://127.0.0.1:${PORT}/api/spotify/token`)).status, 401);
+  const covers = await (await fetch(`http://127.0.0.1:${PORT}/api/covers`)).json();
+  assert.ok(Array.isArray(covers) && covers.length > 10 && covers.every((u) => u.startsWith('https://')), 'cover wall urls');
+  assert.equal((await fetch(`http://127.0.0.1:${PORT}/fx.js`)).status, 200);
+});
+
+await test('create, join, play 5 rounds, scores add up', async () => {
+  const host = await client();
+  const guest = await client();
+  const created = await emit(host, 'room:create', { name: 'Host' });
+  assert.ok(created.ok);
+  assert.equal((await emit(guest, 'room:join', { code: 'ZZZZ', name: 'Guest' })).ok, false);
+  assert.ok((await emit(guest, 'room:join', { code: created.code.toLowerCase(), name: 'Guest' })).ok);
+  await until(host, (s) => s.players.length === 2);
+
+  host.sock.emit('settings:set', { rounds: 5, roundTime: 10 });
+  await until(guest, (s) => s.settings.rounds === 5);
+  guest.sock.emit('game:start'); // not host: ignored
+  await sleep(200);
+  assert.equal(host.state.state, 'lobby');
+  host.sock.emit('game:start');
+
+  let hostCorrect = 0;
+  for (let i = 0; i < 5; i++) {
+    const q = await until(host, (s) => s.game?.phase === 'question' && s.game.index === i, 45000);
+    assert.ok(q.game.audio?.startsWith('https://'));
+    assert.equal(q.game.choices.length, 4);
+    host.sock.emit('answer', { choiceId: q.game.choices[0].id });
+    await sleep(50);
+    guest.sock.emit('answer', { choiceId: q.game.choices[1].id });
+    const rv = await until(host, (s) => s.game?.phase === 'reveal' && s.game.index === i);
+    const correct = rv.game.choices.find((c) => c.correct);
+    assert.ok(correct, 'one correct answer revealed');
+    assert.ok(rv.game.reveal.from.includes('Top Charts'));
+    if (correct.id === q.game.choices[0].id) hostCorrect++;
+    const hp = rv.players.find((p) => p.id === rv.you);
+    assert.equal(hp.lastPoints > 0, correct.id === q.game.choices[0].id);
+  }
+  const fin = await until(host, (s) => s.state === 'final');
+  assert.equal(fin.final.tracks.length, 5);
+  const hp = fin.players.find((p) => p.id === fin.you);
+  assert.equal(hp.score > 0, hostCorrect > 0);
+
+  host.sock.emit('game:lobby');
+  await until(guest, (s) => s.state === 'lobby' && s.players.every((p) => p.score === 0));
+
+  // host leaves -> guest becomes host
+  host.sock.emit('room:leave');
+  const after = await until(guest, (s) => s.players.length === 1);
+  assert.equal(after.hostId, after.you);
+  host.sock.close();
+  guest.sock.close();
+});
+
+server.kill();
+
+// ---------------------------------------------------------------- Spotify login gate
+
+console.log('server (Spotify required, fresh login each visit)');
+
+const PORT2 = 3098;
+const PUBLIC = 'https://example-tunnel.trycloudflare.com';
+const server2 = spawn(process.execPath, ['server.js'], {
+  cwd: root,
+  env: { ...process.env, PORT: String(PORT2), BASE_URL: PUBLIC, SPOTIFY_CLIENT_ID: '0123456789abcdef0123456789abcdef', EARWORM_FAST_TIMERS: '1' },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+let log2 = '';
+server2.stdout.on('data', (d) => (log2 += d));
+for (let i = 0; i < 50 && !log2.includes('running'); i++) await sleep(100);
+
+// raw request so we can send the Host header a tunnel would
+const raw = (pathname, { method = 'GET', headers = {}, body } = {}) =>
+  new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: PORT2, path: pathname, method, headers }, (res) => {
+      let data = '';
+      res.on('data', (c) => (data += c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+    });
+    req.on('error', reject);
+    if (body) req.end(body);
+    else req.end();
+  });
+const asFriend = { host: 'example-tunnel.trycloudflare.com', 'x-forwarded-for': '203.0.113.7', 'cf-connecting-ip': '203.0.113.7' };
+
+await test('login always shows Spotify’s screen, cookie is not persistent', async () => {
+  const r = await raw('/login?return=/r/ABCD', { headers: { host: `127.0.0.1:${PORT2}` } });
+  assert.equal(r.status, 302);
+  const u = new URL(r.headers.location);
+  assert.equal(u.searchParams.get('show_dialog'), 'true');
+  assert.equal(u.searchParams.get('redirect_uri'), `http://127.0.0.1:${PORT2}/callback`, 'host logs in through the fixed local address');
+  const cookie = [].concat(r.headers['set-cookie'] || []).join(';');
+  assert.ok(!/max-age|expires/i.test(cookie), `session cookie only: ${cookie}`);
+});
+
+await test('friends log in through the public link', async () => {
+  const r = await raw('/login', { headers: asFriend });
+  assert.equal(new URL(r.headers.location).searchParams.get('redirect_uri'), `${PUBLIC}/callback`);
+});
+
+await test('host sees setup info, friends don’t', async () => {
+  const host = JSON.parse((await raw('/api/me', { headers: { host: `127.0.0.1:${PORT2}` } })).body);
+  assert.equal(host.host, true);
+  assert.equal(host.publicUrl, PUBLIC);
+  assert.deepEqual(host.redirectUris, [`http://127.0.0.1:${PORT2}/callback`, `${PUBLIC}/callback`]);
+  const friend = JSON.parse((await raw('/api/me', { headers: asFriend })).body);
+  assert.equal(friend.host, false);
+  assert.equal(friend.redirectUris, undefined);
+});
+
+await test('only the host computer can change the Spotify setup', async () => {
+  const body = JSON.stringify({ clientId: 'ffffffffffffffffffffffffffffffff' });
+  const json = { 'content-type': 'application/json' };
+  assert.equal((await raw('/api/setup', { method: 'POST', headers: { ...asFriend, ...json }, body })).status, 403);
+  const bad = await raw('/api/setup', { method: 'POST', headers: { host: `127.0.0.1:${PORT2}`, ...json }, body: JSON.stringify({ clientId: 'nope' }) });
+  assert.equal(bad.status, 400);
+});
+
+await test('removed player is disconnected, told, and can’t rejoin; others can’t remove anyone', async () => {
+  const join = async (name) => {
+    const res = await fetch(`http://127.0.0.1:${PORT2}/api/me`);
+    const cookie = res.headers.get('set-cookie').split(';')[0];
+    const sock = connect(`http://127.0.0.1:${PORT2}`, { extraHeaders: { cookie }, transports: ['websocket'] });
+    const c = { sock, state: null, kicked: false };
+    sock.on('room:state', (s) => (c.state = s));
+    sock.on('room:kicked', () => (c.kicked = true));
+    return c;
+  };
+  const host = await join();
+  const eve = await join();
+  const bob = await join();
+  const { code } = await new Promise((r) => host.sock.emit('room:create', { name: 'Host' }, r));
+  await new Promise((r) => eve.sock.emit('room:join', { code, name: 'Eve' }, r));
+  await new Promise((r) => bob.sock.emit('room:join', { code, name: 'Bob' }, r));
+  await sleep(150);
+  const eveId = eve.state.you;
+  bob.sock.emit('player:kick', { id: eveId }); // not the host: ignored
+  await sleep(150);
+  assert.ok(host.state.players.some((p) => p.id === eveId));
+  host.sock.emit('player:kick', { id: eveId });
+  await sleep(150);
+  assert.equal(eve.kicked, true, 'Eve is told');
+  assert.ok(!host.state.players.some((p) => p.id === eveId), 'Eve is gone for everyone');
+  assert.ok(!bob.state.players.some((p) => p.id === eveId));
+  const again = await new Promise((r) => eve.sock.emit('room:join', { code, name: 'Eve' }, r));
+  assert.equal(again.ok, false);
+  assert.match(again.error, /removed you/);
+  for (const c of [host, eve, bob]) c.sock.close();
+});
+
+await test('guests join without Spotify and paste their songs', async () => {
+  const res = await fetch(`http://127.0.0.1:${PORT2}/api/me`);
+  const cookie = res.headers.get('set-cookie').split(';')[0];
+  const sock = connect(`http://127.0.0.1:${PORT2}`, { extraHeaders: { cookie }, transports: ['websocket'] });
+  let state = null;
+  sock.on('room:state', (s) => (state = s));
+  const ack = await new Promise((r) => sock.emit('room:create', { name: 'Guest' }, r));
+  assert.equal(ack.ok, true);
+  const bad = await new Promise((r) => sock.emit('pasted:add', { text: 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M' }, r));
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /playlist link/);
+  // real song links, nobody logged in to Spotify: found through the public look-up
+  const good = await new Promise((r) => sock.emit('pasted:add', { text: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT\nhttps://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b' }, r));
+  assert.deepEqual(good, { ok: true, added: 2, total: 2 });
+  for (let i = 0; i < 50 && state.players.find((p) => p.id === state.you).pasted.status !== 'ready'; i++) await sleep(200);
+  const me = state.players.find((p) => p.id === state.you);
+  assert.equal(me.pasted.count, 2);
+  assert.equal(me.pasted.status, 'ready', me.pasted.reason || '');
+  sock.emit('pasted:clear');
+  await sleep(100);
+  assert.equal(state.players.find((p) => p.id === state.you).pasted, null);
+
+  // Deezer, for real: a public profile link
+  const dz = await new Promise((r) => sock.emit('deezer:add', { text: 'https://www.deezer.com/profile/5' }, r));
+  assert.equal(dz.ok, true, dz.error);
+  await sleep(100);
+  const mine = state.players.find((p) => p.id === state.you).deezer;
+  assert.equal(mine.picks[0].loved, true);
+  assert.ok(mine.available.length > 1);
+  sock.close();
+});
+
+server2.kill();
+console.log(failures ? `\n${failures} test(s) failed` : '\nall tests passed');
+if (failures) console.log(serverLog);
+process.exit(failures ? 1 : 0);
