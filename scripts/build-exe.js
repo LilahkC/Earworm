@@ -53,6 +53,9 @@ const walk = (dir) => {
 };
 walk(path.join(root, 'public'));
 if (fs.existsSync(path.join(root, 'config.json'))) assets['config.json'] = path.join(root, 'config.json');
+// The Japanese dictionary for romaji titles (unpacked next to the game files: lib/paths.js KUROMOJI_DICT).
+const dict = path.join(root, 'node_modules', 'kuromoji', 'dict');
+for (const f of fs.readdirSync(dict)) assets[`dict/${f}`] = path.join(dict, f);
 
 const seaConfig = path.join(dist, 'sea-config.json');
 fs.writeFileSync(

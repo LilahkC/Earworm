@@ -254,8 +254,10 @@ app.get('/api/library', async (req, res) => {
     const [likedTotal, playlists] = await Promise.all([client.likedTotal().catch(() => null), client.playlists()]);
     res.json({ likedTotal, playlists });
   } catch (e) {
+    console.error(`[library] ${s.profile?.name || 'someone'}: ${e.message}${e.retryAfter ? ` (Spotify asks to wait ${e.retryAfter} s)` : ''}`);
     if (e.status === 401) logOut(s);
-    res.status(e.status === 401 ? 401 : 502).json({ error: e.message });
+    // 424, not 5xx: the tunnel replaces 5xx answers with its own error page, hiding the reason.
+    res.status(e.status === 401 ? 401 : 424).json({ error: e.message, retryAfter: e.retryAfter || null });
   }
 });
 
@@ -379,9 +381,15 @@ io.on('connection', (socket) => {
   });
 });
 
-server.on('error', (e) => {
-  console.error(e.code === 'EADDRINUSE' ? `Port ${PORT} is already in use: is Earworm already running?` : `Server error: ${e.message}`);
-  if (!process.env.EARWORM_LAUNCHER) process.exit(1); // the launcher shows the message and keeps its window open
+// The launcher waits on this: it must not mistake another program on the same port for this game.
+export const ready = new Promise((resolve, reject) => {
+  server.once('listening', resolve);
+  server.once('error', (e) => reject(new Error(e.code === 'EADDRINUSE' ? `Port ${PORT} is already in use: is Earworm already running? Close it first.` : `Server error: ${e.message}`)));
+});
+ready.catch((e) => {
+  if (process.env.EARWORM_LAUNCHER) return; // the launcher shows the message and keeps its window open
+  console.error(e.message);
+  process.exit(1);
 });
 
 server.listen(PORT, () => {

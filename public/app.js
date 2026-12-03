@@ -270,6 +270,16 @@ function spotifyBox(sp, configured) {
   return '';
 }
 
+/** Spotify paused the app (too many requests): say so, and what still works. */
+function pauseBanner(r) {
+  const left = (r?.spotifyPausedUntil || 0) - now();
+  if (left <= 0) return '';
+  const m = Math.ceil(left / 60000);
+  const wait = m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')}` : `${m} min`;
+  return `<div class="notice" style="margin-bottom:16px"><b>Spotify has paused this game for ${wait}</b> (too many requests to Spotify).
+    Until then, Spotify playlists can’t be read and ♡ Save waits. Deezer, pasted songs and the Top Charts still work, and everyone hears 30-second clips.</div>`;
+}
+
 /** Host only: the friends' link changes each launch, so its Spotify redirect must be added each time. */
 function hostBanner() {
   const me = S.me;
@@ -292,6 +302,7 @@ function viewLobby() {
   <div class="topbar">${logo()}<span class="spacer"></span><button class="btn btn-small btn-ghost" data-action="leave">Leave room</button></div>
   ${r.notice ? `<div class="notice" style="margin-bottom:16px">${esc(r.notice)}</div>` : ''}
   ${hostBanner()}
+  ${pauseBanner(r)}
   <h1 class="sr-only">Room ${esc(r.code)}: lobby</h1>
   <div class="lobby">
     <div class="lobby-side">
@@ -400,7 +411,7 @@ function viewMyMusic(me) {
   const lib = S.library;
   let body;
   if (S.libraryState === 'loading' || S.libraryState === 'idle') body = `<p class="muted small">Loading your library…</p>`;
-  else if (S.libraryState === 'error') body = `<div class="notice">Couldn’t load your Spotify library. <button class="btn btn-small" data-action="reload-library">Retry</button></div>`;
+  else if (S.libraryState === 'error') body = `<div class="notice">Couldn’t load your Spotify library${S.libraryError ? ` (${esc(S.libraryError)})` : ''}. <button class="btn btn-small" data-action="reload-library">Retry</button></div>`;
   else {
     const f = S.filter.trim().toLowerCase();
     const pls = lib.playlists.filter((p) => !f || p.name.toLowerCase().includes(f) || p.owner.toLowerCase().includes(f));
@@ -514,6 +525,7 @@ function viewBlend(r, host, hostName) {
       <div class="setting"><span>Songs start</span>${seg('startAt', 'Where songs start', ['intro', 'middle', 'random'], (o) => ({ intro: 'From the start', middle: 'Mid-song', random: 'Random' })[o])}</div>
       <div class="setting"><span>A few songs in common first <span class="small muted">(max 20%)</span></span>${tog('preferShared', 'A few songs in common first')}</div>
       <div class="setting"><span>Mix in the Top Charts</span>${tog('charts', 'Mix in the Top Charts')}</div>
+      <div class="setting"><span>Avoid songs already played <span class="small muted">(in this room)</span></span>${tog('noRepeats', 'Avoid songs already played in this room')}</div>
     </div>
     <p class="small muted" style="margin:16px 0 0">${esc(audioNote)}</p>
     <div class="start-row">
@@ -1046,7 +1058,8 @@ function syncAudio() {
     return;
   }
   const key = `${g.index}`;
-  const viaSpotify = SP.ready && !!g.spotifyUri;
+  // While Spotify has paused the app, full songs can't be started: play the clip.
+  const viaSpotify = SP.ready && !!g.spotifyUri && !(r.spotifyPausedUntil > now());
   if (g.phase === 'countdown') {
     if (playingKey !== null && playingKey !== key) { audio.pause(); playingKey = null; }
     if (spKey !== null && spKey !== key) { spPause(); spKey = null; }
@@ -1123,11 +1136,14 @@ async function loadLibrary() {
       toast('Your Spotify session expired, connect again.');
       return render();
     }
-    if (!res.ok) throw new Error();
-    S.library = await res.json();
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || `error ${res.status}`);
+    S.library = body;
     S.libraryState = 'ready';
-  } catch {
+    S.libraryError = null;
+  } catch (e) {
     S.libraryState = 'error';
+    S.libraryError = e.message;
   }
   render();
 }

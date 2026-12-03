@@ -144,7 +144,8 @@ async function startServer(baseUrl) {
   process.env.PORT = PORT;
   process.env.BASE_URL = baseUrl;
   process.env.EARWORM_LAUNCHER = '1'; // the server leaves the startup message to the banner below
-  await import('../server.js');
+  const { ready } = await import('../server.js');
+  await ready; // throws if the port is taken (e.g. Earworm already running)
 }
 
 async function waitFor(url, ms) {
@@ -192,7 +193,11 @@ if (!LOCAL) {
   }
 }
 
-await startServer(baseUrl);
+try {
+  await startServer(baseUrl);
+} catch (e) {
+  return fatal(e.message);
+}
 if (!(await waitFor(`http://127.0.0.1:${PORT}/api/me`, 15_000))) {
   await fatal(`The game server didn’t start. Is something else already using port ${PORT}?`);
 }
@@ -223,4 +228,15 @@ say(`  Keep this window open while you play. ${IS_EXE ? 'Close it' : 'Press Ctrl
 openBrowser(localUrl);
 }
 
-main().catch((e) => fatal(`Something went wrong: ${e.message}`));
+// `Earworm.exe --self-test`: check the parts that are unpacked from the exe, then exit.
+async function selfTest() {
+  const { prepareAppFiles, KUROMOJI_DICT } = await import('../lib/paths.js');
+  prepareAppFiles();
+  const { romanizeTitle } = await import('../lib/names.js');
+  say(`dictionary: ${KUROMOJI_DICT} (${fs.existsSync(path.join(KUROMOJI_DICT, 'base.dat.gz')) ? 'found' : 'MISSING'})`);
+  say(`romaji: ${await romanizeTitle('夜に駆ける')}`);
+  process.exit(0);
+}
+
+if (process.argv.includes('--self-test')) selfTest().catch((e) => fatal(`Self-test failed: ${e.message}`));
+else main().catch((e) => fatal(`Something went wrong: ${e.message}`));

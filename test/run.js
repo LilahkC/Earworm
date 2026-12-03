@@ -10,10 +10,10 @@ import path from 'node:path';
 import { io as connect } from 'socket.io-client';
 import { blend, pickBalanced } from '../lib/blend.js';
 import { normalizeSpotifyTrack, trackKey, cleanTitle, extractTrackIds, shuffle } from '../lib/util.js';
-import { SpotifyClient } from '../lib/spotify.js';
+import { SpotifyClient, spotifyPause } from '../lib/spotify.js';
 import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly } from '../lib/deezer.js';
 import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS } from '../lib/room.js';
-import { isJapanese, romanizeKana, toEnglish } from '../lib/names.js';
+import { isJapanese, romanizeKana, toEnglish, romanizeTitle } from '../lib/names.js';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 let failures = 0;
@@ -84,6 +84,15 @@ await test('looks pasted songs up one by one when the batch endpoint is refused'
   const out = await client.tracksByIds(['A'.repeat(22), 'B'.repeat(22), 'C'.repeat(22), 'bad id']);
   assert.deepEqual(out.map((t) => t.title).sort(), ['Song A', 'Song C']);
   assert.equal(calls.filter((u) => u.startsWith('/tracks/')).length, 3, 'invalid ids are never requested');
+});
+
+await test('Japanese titles are told apart (never all one song)', () => {
+  assert.notEqual(trackKey('夜に駆ける', 'YOASOBI'), trackKey('アイドル', 'YOASOBI'));
+  assert.equal(trackKey('夜に駆ける', 'YOASOBI'), trackKey('夜に駆ける', 'yoasobi'));
+  assert.notEqual(trackKey('がっこう', 'X'), trackKey('かっこう', 'X'), 'が and か differ');
+  assert.equal(trackKey('Beyoncé & Jay-Z', 'X'), trackKey('beyonce and jay z', 'X'));
+  const { pool } = blend([{ playerId: 'a', tracks: [T('夜に駆ける', 'YOASOBI'), T('アイドル', 'YOASOBI'), T('怪物', 'YOASOBI')] }]);
+  assert.equal(pool.length, 3);
 });
 
 await test('blend dedupes across libraries and records owners', () => {
@@ -185,20 +194,51 @@ function pagedSpotify(total) {
   return client;
 }
 
-await test('big Spotify lists: 2 random pages from anywhere, not the whole list', async () => {
-  let deep = 0;
-  for (let run = 0; run < 20; run++) {
+await test('big Spotify lists: 4 blocks spread over the whole list, never always the newest songs', async () => {
+  const parts = [0, 0, 0, 0];
+  let firstPage = 0;
+  for (let run = 0; run < 40; run++) {
     const client = pagedSpotify(2000);
     const out = await client.playlistTracks('p', 2000);
-    assert.equal(client.asked.length, 2, 'two requests only');
-    assert.equal(out.length, 100);
-    if (Math.max(...client.asked) >= 500) deep++;
+    assert.equal(client.asked.length, 4, 'four requests only');
+    assert.equal(out.length, 200);
+    const offs = [...client.asked].sort((a, b) => a - b);
+    offs.forEach((o, i) => { assert.ok(o >= i * 487 && o < (i + 1) * 488, `block ${i} in its quarter (${o})`); parts[i]++; });
+    if (offs[0] === 0) firstPage++;
   }
-  assert.ok(deep >= 10, 'pages come from all over the list');
+  assert.ok(firstPage < 5, 'the newest songs are not in every game');
   const small = pagedSpotify(70);
-  assert.equal((await small.liked(70)).length, 70, 'a 70-song list is read whole (2 pages)');
-  const unknown = pagedSpotify(300);
-  assert.equal((await unknown.liked(undefined)).length, 100, 'size unknown: first page tells it');
+  assert.equal((await small.liked(70)).length, 70, 'a 70-song list is read whole');
+  const mid = pagedSpotify(180);
+  assert.equal((await mid.liked(180)).length, 180, 'up to 200 songs: read whole');
+  for (let run = 0; run < 10; run++) {
+    const unknown = pagedSpotify(3000);
+    const out = await unknown.liked(undefined);
+    assert.equal(unknown.asked.length, 5, 'size unknown: one request tells it, then 4 blocks');
+    assert.ok(!out.some((t) => t.spotifyId === 't0') || unknown.asked.filter((o) => o === 0).length === 2, 'the first page only counts if a block lands there');
+    assert.ok(out.length >= 150 && new Set(out.map((t) => t.spotifyId)).size === out.length, 'no duplicates');
+  }
+});
+
+await test('one song per artist per game while other artists are left', async () => {
+  // A library made of whole albums: 10 artists × 10 songs, in album order.
+  const albums = Array.from({ length: 100 }, (_, i) => T(`Song ${i}`, `Artist ${Math.floor(i / 10)}`));
+  for (let run = 0; run < 20; run++) {
+    const { picked } = await pickBalanced([{ playerId: 'a', tracks: albums }], { want: 10, isPlayable: yes });
+    assert.equal(new Set(picked.map((t) => t.artists[0])).size, 10, 'ten different artists');
+  }
+  const { picked } = await pickBalanced([{ playerId: 'a', tracks: albums.slice(0, 30) }], { want: 10, isPlayable: yes });
+  assert.equal(picked.length, 10, 'only 3 artists: they come back rather than a short game');
+  // Unplayable songs don't block their artist.
+  const onlyOne = [T('Bad', 'Solo'), T('Good', 'Solo'), ...lib('o', 5)];
+  for (let run = 0; run < 10; run++) {
+    const { picked: p2 } = await pickBalanced([{ playerId: 'a', tracks: onlyOne }], { want: 6, isPlayable: async (t) => (t.title === 'Bad' ? null : {}) });
+    assert.ok(p2.some((t) => t.title === 'Good'), 'Solo still gets in with its playable song');
+  }
+  // A second song by an artist beats a song from an earlier game.
+  const songs = [T('A1', 'Ann'), T('A2', 'Ann'), T('B1', 'Bob')];
+  const { picked: p3 } = await pickBalanced([{ playerId: 'a', tracks: songs }], { want: 2, isPlayable: yes, avoid: new Set([songs[2].key]) });
+  assert.deepEqual(p3.map((t) => t.title).sort(), ['A1', 'A2']);
 });
 
 await test('“too many requests” fails fast instead of stalling the game', async () => {
@@ -210,6 +250,7 @@ await test('“too many requests” fails fast instead of stalling the game', as
     await assert.rejects(client.get('/me'), (e) => e.status === 429);
   } finally {
     globalThis.fetch = realFetch;
+    spotifyPause.until = 0; // a 30 s pause would leak into the next tests
   }
   assert.ok(Date.now() - t0 < 1000, 'no 30-second wait');
 });
@@ -315,6 +356,37 @@ await test('kana-only names are romanized; kanji is left to MusicBrainz', () => 
   assert.ok(isJapanese('藤井風') && isJapanese('ヨルシカ') && !isJapanese('YOASOBI') && !isJapanese('Beyoncé'));
 });
 
+await test('Japanese titles become “Romaji (original)”, others stay as they are', async () => {
+  assert.equal(await romanizeTitle('夜に駆ける'), 'Yoru ni Kakeru (夜に駆ける)');
+  assert.equal(await romanizeTitle('アイドル'), 'Aidoru (アイドル)');
+  assert.equal(await romanizeTitle('Lemon'), 'Lemon');
+  assert.equal(await romanizeTitle('Shinunoga E-Wa'), 'Shinunoga E-Wa');
+});
+
+await test('a game shows Japanese titles as romaji (original) in choices, reveal and tracklist', async () => {
+  const jp = (title, artist) => T(title, artist, { spotifyId: `${artist}${title}`.padEnd(22, 'x').slice(0, 22) });
+  const lib1 = [jp('夜に駆ける', 'YOASOBI'), jp('アイドル', 'YOASOBI'), jp('怪物', 'YOASOBI'), jp('群青', 'YOASOBI'), jp('ハルジオン', 'YOASOBI')];
+  const room = new Room('JPT1', {
+    emit: () => {},
+    spotifyFor: () => ({ liked: async () => lib1, playlistTracks: async () => [] }),
+    deezer: { ...DEEZER_NONE },
+    toEnglish: async (n) => n,
+  });
+  room.join({ id: 'a', name: 'A', spotify: true }, 'a');
+  room.setAudio('a', 'spotify');
+  room.setSources('a', { liked: true, likedTotal: 5, playlists: [] });
+  room.setSettings('a', { rounds: 5 });
+  await room.start('a');
+  const shown = room.game.rounds.flatMap((r) => r.choices.map((c) => c.title));
+  assert.ok(shown.every((t) => /^[A-Za-z].* \(.+\)$/.test(t)), shown.join(' / '));
+  const r0 = room.game.rounds[0];
+  assert.match(room.view('a').game.choices.find((c) => c.title.includes(r0.track.title)).title, /\(/);
+  assert.ok(isJapanese(r0.track.title), 'the original title is kept for Spotify searches and saves');
+  room.state = 'final';
+  assert.ok(room.view('a').final.tracks.every((t) => /\(.+\)$/.test(t.title)), 'tracklist too');
+  room.destroy();
+});
+
 await test('MusicBrainz gives the English name (real look-up)', async () => {
   assert.match(await toEnglish('藤井風'), /^(Fujii Kaze|Kaze Fujii)$/);
   assert.equal(await toEnglish('Daft Punk'), 'Daft Punk', 'non-Japanese names are left alone');
@@ -383,6 +455,34 @@ await test('pages through a Deezer playlist and album', async () => {
   const album = await deezerCollectionTracks('album', '302127', { image: 'https://img/cover.jpg' });
   assert.ok(album.length >= 10);
   assert.equal(album[0].image, 'https://img/cover.jpg', 'album tracks get the album cover');
+});
+
+await test('big Deezer lists: blocks spread over the whole list, not always the first 100', async () => {
+  const realFetch = globalThis.fetch;
+  const asked = [];
+  globalThis.fetch = async (url) => {
+    const u = new URL(url);
+    const index = Number(u.searchParams.get('index') || 0);
+    const limit = Number(u.searchParams.get('limit') || 25);
+    asked.push(index);
+    const data = Array.from({ length: Math.min(limit, 5000 - index) }, (_, i) => ({ id: index + i + 1, title: `S${index + i}`, artist: { name: `A${index + i}` }, preview: 'https://clip' }));
+    return new Response(JSON.stringify({ data, total: 5000, next: 'more' }));
+  };
+  try {
+    let fromTop = 0;
+    for (let run = 0; run < 6; run++) {
+      asked.length = 0;
+      const out = await deezerCollectionTracks('playlist', '1', { max: 200 });
+      assert.equal(out.length, 200);
+      assert.equal(asked.length, 5, 'one request for the size, then 4 blocks');
+      const blocks = asked.slice(1).sort((a, b) => a - b);
+      blocks.forEach((o, i) => assert.ok(o >= i * 1237 && o < (i + 1) * 1238, `block ${i} in its quarter (${o})`));
+      if (out.some((t) => t.deezerId <= 50) && blocks[0] > 50) fromTop++;
+    }
+    assert.equal(fromTop, 0, 'the first page read for the size is not kept');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 await test('songs listed without a clip get one from their Deezer id', async () => {
@@ -711,17 +811,56 @@ await test('everyone sees who clicked first, in order, but not what they picked'
 
 console.log('♥ save, and who has each song');
 
-await test('♥ save uses Spotify’s save endpoint, falling back to the newer library one', async () => {
+await test('♥ save uses Spotify’s 2026 library endpoint, the old one only if that’s missing', async () => {
   const client = new SpotifyClient({ accessToken: 'x', expiresAt: Date.now() + 1e6 }, 'id');
-  const calls = [];
+  let calls = [];
   client.request = async (method, url) => {
     calls.push(`${method} ${url}`);
-    if (url.startsWith('/me/tracks')) throw Object.assign(new Error('gone'), { status: 404 });
     return {};
   };
   await client.saveTrack('4cOdK2wGLETKBW3PvgPWqT');
-  assert.deepEqual(calls, ['PUT /me/tracks?ids=4cOdK2wGLETKBW3PvgPWqT', 'PUT /me/library?uris=spotify%3Atrack%3A4cOdK2wGLETKBW3PvgPWqT']);
+  assert.deepEqual(calls, ['PUT /me/library?uris=spotify%3Atrack%3A4cOdK2wGLETKBW3PvgPWqT'], 'new apps: /me/library only');
+
+  calls = [];
+  client.request = async (method, url) => {
+    calls.push(`${method} ${url}`);
+    if (url.startsWith('/me/library')) throw Object.assign(new Error('no such endpoint'), { status: 404 });
+    return {};
+  };
+  await client.saveTrack('4cOdK2wGLETKBW3PvgPWqT');
+  assert.deepEqual(calls, ['PUT /me/library?uris=spotify%3Atrack%3A4cOdK2wGLETKBW3PvgPWqT', 'PUT /me/tracks?ids=4cOdK2wGLETKBW3PvgPWqT'], 'older apps: falls back');
+
+  client.request = async () => { throw Object.assign(new Error('Spotify 403 on /v1/me/library: Insufficient client scope'), { status: 403 }); };
+  await assert.rejects(client.saveTrack('4cOdK2wGLETKBW3PvgPWqT'), /Insufficient client scope/, 'a real refusal is reported as is');
   await assert.rejects(client.saveTrack('bad id'));
+});
+
+await test('♥ save tells a login without the permission apart from a Spotify refusal', async () => {
+  const withScope = (scope, saveTrack) => {
+    const c = new SpotifyClient({ accessToken: 'x', expiresAt: Date.now() + 1e6, scope }, 'id');
+    c.liked = async () => [T('Rolling in the Deep', 'Adele', { spotifyId: 'a'.repeat(22) }), T('Yellow', 'Coldplay', { spotifyId: 'c'.repeat(22) }), T('Halo', 'Beyoncé', { spotifyId: 'h'.repeat(22) })];
+    c.playlistTracks = async () => [];
+    c.saveTrack = saveTrack;
+    return c;
+  };
+  const play = async (client) => {
+    const room = new Room('LIK2', { emit: () => {}, spotifyFor: () => client, deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n });
+    room.join({ id: 'me', name: 'Me', spotify: true }, 'me');
+    room.setAudio('me', 'spotify');
+    room.setSources('me', { liked: true, likedTotal: 3, playlists: [] });
+    room.setSettings('me', { rounds: 5 });
+    await room.start('me');
+    room.state = 'final'; // jump to the end: every song is revealed
+    const res = await room.likeTrack('me', 0);
+    room.destroy();
+    return res;
+  };
+  const old = await play(withScope('user-read-private streaming user-library-read', async () => {}));
+  assert.match(old.error, /doesn’t include saving songs/);
+  const refused = await play(withScope('user-library-read user-library-modify', async () => { throw Object.assign(new Error('Spotify 403 on /v1/me/library: Forbidden'), { status: 403 }); }));
+  assert.match(refused.error, /Spotify refused to save it \(Spotify 403 on \/v1\/me\/library: Forbidden\)/);
+  const ok = await play(withScope('user-library-read user-library-modify', async () => {}));
+  assert.equal(ok.ok, true);
 });
 
 await test('♥ save: only revealed songs, only Spotify players, Deezer songs looked up first', async () => {
@@ -755,33 +894,64 @@ await test('♥ save: only revealed songs, only Spotify players, Deezer songs lo
   room.destroy();
 });
 
-await test('who has each song: any playlist (selected or not), Liked Songs, Deezer, pasted', async () => {
+await test('who has each song: picked playlists, Liked Songs (1 request per game), Deezer, pasted', async () => {
   const lemon = T('Lemon', 'Kenshi Yonezu', { spotifyId: 'L'.repeat(22) });
   const halo = T('Halo', 'Beyoncé', { spotifyId: 'H'.repeat(22) });
-  const yellow = T('Yellow', 'Coldplay');
-  const pages = {
-    me: [{ source: 'Liked Songs', tracks: [lemon] }, { source: 'Road trip', tracks: [halo, yellow] }], // Road trip isn't selected
-    ana: [{ source: 'Liked Songs', tracks: [halo] }],
-  };
+  const yellow = T('Yellow', 'Coldplay', { spotifyId: 'Y'.repeat(22) });
+  const toxic = T('Toxic', 'Britney Spears', { spotifyId: 'X'.repeat(22) });
+  const umbrella = T('Umbrella', 'Rihanna', { spotifyId: 'U'.repeat(22) });
+  let backgroundReads = 0;
+  const likedChecks = [];
+  const likedSets = { me: new Set(['L'.repeat(22)]), ana: new Set(['H'.repeat(22), 'Y'.repeat(22)]) };
   const client = (pid) => ({
-    liked: async () => [lemon, halo, yellow],
-    playlistTracks: async () => [],
-    libraryPages: async function* () { for (const p of pages[pid] || []) yield p; },
+    liked: async () => [],
+    playlistTracks: async () => (pid === 'me' ? [lemon, halo, yellow, toxic, umbrella] : []),
+    libraryPages: async function* () { backgroundReads++; },
+    likedAmong: async (ids) => {
+      likedChecks.push(pid);
+      return new Set(ids.filter((id) => likedSets[pid]?.has(id)));
+    },
   });
   const deezer = { ...DEEZER_NONE, pages: async function* () { yield [yellow]; } };
-  const room = new Room('HAS1', { emit: () => {}, spotifyFor: client, deezer, indexPace: { spotify: 1, deezer: 1 }, toEnglish: async (n) => n });
+  const room = new Room('HAS1', { emit: () => {}, spotifyFor: client, deezer, indexPace: { spotify: 1, deezer: 1 }, toEnglish: async (n) => n, romanizeTitle: async (t) => t });
   room.join({ id: 'me', name: 'Me', spotify: true }, 'me');
   room.join({ id: 'ana', name: 'Ana', spotify: true }, 'ana');
   room.join({ id: 'gus', name: 'Gus', spotify: false }, 'gus');
+  for (const id of ['me', 'ana']) room.setAudio(id, 'spotify');
+  room.setSources('me', { liked: false, playlists: [{ id: 'rt', name: 'Road trip', total: 5 }] });
   room.indexDeezerList(room.players.get('gus'), { id: '9', kind: 'playlist', name: 'Mix', loved: false });
   room.addPasted('gus', `https://open.spotify.com/track/${'L'.repeat(22)}`);
-  for (let i = 0; i < 50 && room.indexing; i++) await sleep(20);
+  room.setSettings('me', { rounds: 5 });
+  room.hostId = 'me';
+  await room.start('me');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.equal(backgroundReads, 0, 'Spotify libraries are never read in the background');
+  assert.deepEqual(likedChecks.sort(), ['ana', 'me'], 'one Liked Songs check per Spotify player per game');
   const who = (t) => Object.fromEntries(room.holdersOf(t).map((h) => [h.name, h.where.sort().join(', ')]));
   assert.deepEqual(who(halo), { Me: 'Road trip', Ana: 'Liked Songs' });
-  assert.deepEqual(who(yellow), { Me: 'Road trip', Gus: '“Mix” (Deezer)' });
-  assert.deepEqual(who(lemon), { Me: 'Liked Songs', Gus: 'pasted songs' });
-  assert.ok(room.view('me').players.find((p) => p.id === 'me').known >= 3);
+  assert.deepEqual(who(yellow), { Me: 'Road trip', Ana: 'Liked Songs', Gus: '“Mix” (Deezer)' });
+  assert.deepEqual(who(lemon), { Me: 'Liked Songs, Road trip', Gus: 'pasted songs' });
   room.destroy();
+});
+
+await test('during a Spotify pause nothing is sent to Spotify, and everyone gets clips', async () => {
+  const client = new SpotifyClient({ accessToken: 'x', expiresAt: Date.now() + 1e6 }, 'id');
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => (calls++, new Response('{}', { status: 429, headers: { 'retry-after': '8107' } }));
+  try {
+    await assert.rejects(client.get('/me'), /paused this app for 2 h 16/);
+    await assert.rejects(client.get('/me/playlists'), /paused/);
+    await assert.rejects(client.saveTrack('4cOdK2wGLETKBW3PvgPWqT'), /paused/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.equal(calls, 1, 'only the first request reached Spotify');
+  const room = new Room('PAU1', { emit: () => {}, spotifyFor: () => null });
+  room.join({ id: 'a', name: 'A', spotify: false }, 'a');
+  assert.ok(room.view('a').spotifyPausedUntil > Date.now(), 'the game shows the pause');
+  room.destroy();
+  spotifyPause.until = 0; // end the pretend pause for the next tests
 });
 
 await test('“Random” start: anywhere in the song, different every round, room left to guess', () => {
@@ -803,6 +973,67 @@ await test('“Random” start: anywhere in the song, different every round, roo
   assert.ok(room.startPosition(song) >= 50_000 && room.clipOffset() === 0);
   room.setSettings('h', { startAt: 'nonsense' });
   assert.equal(room.settings.startAt, 'middle', 'unknown values are ignored');
+  room.destroy();
+});
+
+await test('no repeats: songs already played in the room come last', async () => {
+  const songs = lib('x', 12);
+  const avoid = new Set(songs.slice(0, 8).map((t) => t.key));
+  for (let run = 0; run < 10; run++) {
+    const { picked } = await pickBalanced([{ playerId: 'a', tracks: songs }], { want: 4, isPlayable: yes, avoid });
+    assert.ok(picked.every((t) => !avoid.has(t.key)), 'only the 4 unplayed ones');
+  }
+  const { picked } = await pickBalanced([{ playerId: 'a', tracks: songs }], { want: 6, isPlayable: yes, avoid });
+  assert.equal(picked.filter((t) => !avoid.has(t.key)).length, 4, 'played songs only fill in once fresh ones run out');
+});
+
+await test('600 pasted songs, 3 games in a row: never the same song twice', async () => {
+  const ids = Array.from({ length: 600 }, (_, i) => `p${String(i).padStart(21, '0')}`);
+  let looked = 0;
+  const publicLookup = async (list) => {
+    looked += list.length;
+    return list.map((id) => ({ ...T(`Song ${id}`, `Artist ${id}`), spotifyId: id, deezerId: 1, preview: 'https://clip' }));
+  };
+  const room = new Room('NRP1', { emit: () => {}, spotifyFor: () => null, publicLookup, deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n });
+  room.join({ id: 'host', name: 'Host', spotify: false }, 'host');
+  room.join({ id: 'gus', name: 'Gus', spotify: false }, 'gus');
+  room.addPasted('gus', ids.map((id) => `https://open.spotify.com/track/${id}`).join('\n'));
+  await sleep(50);
+  room.setSettings('host', { rounds: 10 });
+  const seen = new Set();
+  for (let game = 0; game < 3; game++) {
+    await room.start('host');
+    assert.equal(room.state, 'playing', room.notice || '');
+    for (const r of room.game.rounds) {
+      assert.ok(!seen.has(r.track.key), `game ${game + 1} repeated ${r.track.title}`);
+      seen.add(r.track.key);
+    }
+    room.backToLobby('host');
+  }
+  assert.equal(seen.size, 30);
+  assert.ok(looked <= 20 * 4, `only new songs are looked up (${looked})`);
+  room.destroy();
+});
+
+await test('“Avoid songs already played” is an option: on by default, off lets songs come back', async () => {
+  const songs = lib('x', 6).map((t, i) => ({ ...t, spotifyId: String(i).repeat(22), deezerId: 1, preview: 'https://clip' }));
+  const client = () => ({ liked: async () => songs, playlistTracks: async () => [], likedAmong: async () => new Set() });
+  const room = new Room('NRP2', { emit: () => {}, spotifyFor: client, deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n, romanizeTitle: async (t) => t });
+  assert.equal(room.settings.noRepeats, true);
+  room.join({ id: 'h', name: 'H', spotify: true }, 'h');
+  room.setSources('h', { liked: true, likedTotal: 6, playlists: [] });
+  room.setSettings('h', { rounds: 5 });
+  const play = async () => { await room.start('h'); assert.equal(room.state, 'playing', room.notice || ''); const keys = room.game.rounds.map((r) => r.track.key); room.backToLobby('h'); return keys; };
+  const first = await play();
+  const second = await play();
+  assert.equal(second.filter((k) => first.includes(k)).length, 4, 'on: only 1 new song left, so 4 played ones fill in');
+  room.setSettings('h', { noRepeats: false });
+  assert.equal(room.settings.noRepeats, false);
+  let overlap = 0;
+  for (let i = 0; i < 5; i++) overlap += (await play()).filter((k) => first.includes(k)).length;
+  assert.ok(overlap > 0, 'off: played songs are drawn like any other');
+  room.setSettings('h', { noRepeats: 'nope' });
+  assert.equal(room.settings.noRepeats, false, 'ignores bad values');
   room.destroy();
 });
 
