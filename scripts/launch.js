@@ -43,8 +43,12 @@ function ensureDeps() {
 }
 
 function clientIdConfigured() {
+  if (process.env.SPOTIFY_CLIENT_ID !== undefined) return !!process.env.SPOTIFY_CLIENT_ID;
   try {
-    return !!process.env.SPOTIFY_CLIENT_ID || /^SPOTIFY_CLIENT_ID=\s*\S+/m.test(fs.readFileSync(path.join(root, '.env'), 'utf8'));
+    if (/^SPOTIFY_CLIENT_ID=\s*\S+/m.test(fs.readFileSync(path.join(root, '.env'), 'utf8'))) return true;
+  } catch { /* no .env */ }
+  try {
+    return !!JSON.parse(fs.readFileSync(path.join(root, 'config.json'), 'utf8')).spotifyClientId;
   } catch {
     return false;
   }

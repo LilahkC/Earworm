@@ -21,7 +21,17 @@ const LOCAL_URL = `http://127.0.0.1:${PORT}`;
 // The address friends use. RENDER_EXTERNAL_URL is set automatically when deployed on Render;
 // the launcher sets BASE_URL to its tunnel link.
 const BASE_URL = (process.env.BASE_URL || process.env.RENDER_EXTERNAL_URL || LOCAL_URL).replace(/\/$/, '');
-let CLIENT_ID = process.env.SPOTIFY_CLIENT_ID || ''; // can be set from the host's setup page
+// Spotify Client ID: committed in config.json (not a secret: it appears in every login link),
+// set from the host's setup page. A SPOTIFY_CLIENT_ID environment variable overrides it.
+const CONFIG_FILE = path.join(ROOT, 'config.json');
+function readConfig() {
+  try {
+    return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+let CLIENT_ID = process.env.SPOTIFY_CLIENT_ID !== undefined ? process.env.SPOTIFY_CLIENT_ID : readConfig().spotifyClientId || '';
 const SECURE = BASE_URL.startsWith('https://');
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const LOGOUT_AFTER_LEAVING_MS = 2 * 60 * 1000;
@@ -209,13 +219,7 @@ app.post('/api/setup', (req, res) => {
   if (!isHostRequest(req)) return res.status(403).json({ error: 'Only the computer running the game can change its setup.' });
   const id = String(req.body?.clientId || '').trim();
   if (!/^[0-9a-f]{32}$/i.test(id)) return res.status(400).json({ error: 'A Spotify Client ID is 32 letters and digits. Copy it from your app’s page on developer.spotify.com.' });
-  const file = path.join(ROOT, '.env');
-  let env = '';
-  try {
-    env = fs.readFileSync(file, 'utf8');
-  } catch { /* new file */ }
-  env = /^SPOTIFY_CLIENT_ID=.*$/m.test(env) ? env.replace(/^SPOTIFY_CLIENT_ID=.*$/m, `SPOTIFY_CLIENT_ID=${id}`) : `${env.trimEnd()}\nSPOTIFY_CLIENT_ID=${id}\n`.trimStart();
-  fs.writeFileSync(file, env);
+  fs.writeFileSync(CONFIG_FILE, `${JSON.stringify({ ...readConfig(), spotifyClientId: id }, null, 2)}\n`);
   CLIENT_ID = id;
   res.json({ ok: true });
 });

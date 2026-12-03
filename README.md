@@ -27,16 +27,18 @@ Keep the window open while you play. Close it, or press Ctrl+C, to stop.
 
 macOS / Linux: run `./start.sh`. Add `--local` to play only on this computer.
 
-## Spotify setup (once per computer)
+## Spotify setup (once)
 
-Spotify only allows "Log in with Spotify" for a registered app. The first time, your browser shows a setup page that walks you through it:
+Spotify only allows "Log in with Spotify" for a registered app. Its **Client ID** is stored in `config.json`, which is committed, so a fresh download is ready to go. It isn't a secret: it appears in every Spotify login link, and this game uses no client secret.
+
+To use your own Spotify app instead, empty `spotifyClientId` in `config.json`. Your browser then shows a setup page that walks you through it:
 
 1. Create an app at <https://developer.spotify.com/dashboard>, and tick **Web API** and **Web Playback SDK**.
 2. Add the **Redirect URIs** the page shows.
 3. Add your friends' Spotify emails under **User Management**. Spotify allows only 5 users in this mode.
-4. Paste the **Client ID**.
+4. Paste the Client ID. The page saves it to `config.json`.
 
-The Client ID is saved in `.env`, which is never committed to git, so you do this again on each new computer. Friends who aren't on your list can still play with Deezer or copy-paste.
+Friends who aren't on the list can still play with Deezer or copy-paste.
 
 The friends link changes on every launch. Add its `/callback` address in your Spotify app each time, if friends log in with Spotify. The launcher copies it to your clipboard. For a fixed link, deploy on Render (`render.yaml` is included).
 
