@@ -511,7 +511,7 @@ function viewBlend(r, host, hostName) {
     <div class="settings">
       <div class="setting"><span>Rounds</span>${seg('rounds', 'Rounds', ROUND_OPTIONS)}</div>
       <div class="setting"><span>Time to answer</span>${seg('roundTime', 'Time to answer', TIME_OPTIONS, (o) => `${o}s`)}</div>
-      <div class="setting"><span>Songs start</span>${seg('startAt', 'Where songs start', ['intro', 'middle'], (o) => (o === 'intro' ? 'From the start' : 'Mid-song'))}</div>
+      <div class="setting"><span>Songs start</span>${seg('startAt', 'Where songs start', ['intro', 'middle', 'random'], (o) => ({ intro: 'From the start', middle: 'Mid-song', random: 'Random' })[o])}</div>
       <div class="setting"><span>A few songs in common first <span class="small muted">(max 20%)</span></span>${tog('preferShared', 'A few songs in common first')}</div>
       <div class="setting"><span>Mix in the Top Charts</span>${tog('charts', 'Mix in the Top Charts')}</div>
     </div>
@@ -604,7 +604,7 @@ function viewGame(fresh) {
     // In the order they clicked: who buzzed first, and how fast (not what they picked).
     const answered = byAnswerOrder(r.players);
     text = `<div class="label">Song ${g.index + 1} of ${g.total}</div>
-      <h2>${mine ? 'Locked in. Waiting for the others…' : 'What’s playing?'}</h2>
+      <h2>${mine ? 'Locked in! See what the others picked…' : 'What’s playing?'}</h2>
       <ol class="answered-row" aria-label="Answered, in order">${answered.map((p) => `
         <li class="buzz ${p.answerRank === 1 ? 'first' : ''} ${isNew(`a${roundKey}`, p.id) ? 'pop' : ''}" title="${esc(p.name)}: ${ordinal(p.answerRank)} in ${secs(p.answerMs)}">
           <span class="rank-no">${p.answerRank === 1 ? '⚡' : ordinal(p.answerRank)}</span>${avatar(p, 'sm')}<span class="buzz-name">${esc(p.name)}</span><span class="buzz-time">${secs(p.answerMs)}</span>
@@ -624,7 +624,8 @@ function viewGame(fresh) {
     if (reveal) cls = c.correct ? 'correct' : c.id === mine ? `wrong ${fresh ? 'shake' : ''}` : 'dim';
     else if (c.id === mine) cls = 'mine';
     if (fresh && !reveal) cls += ' enter';
-    const pickers = reveal ? (c.pickedBy || []).map((id) => r.players.find((p) => p.id === id)).filter(Boolean) : [];
+    // Who picked this one: at the reveal, and live once you've answered yourself.
+    const pickers = (c.pickedBy || []).map((id) => r.players.find((p) => p.id === id)).filter(Boolean);
     const state = reveal ? (c.correct ? ', correct answer' : c.id === mine ? ', your answer, wrong' : '') : c.id === mine ? ', your answer' : '';
     return `<button class="choice ${cls}" id="choice-${c.id}" style="--c:${PALETTE[i % PALETTE.length]};animation-delay:${i * 70}ms" data-action="answer" data-id="${c.id}" aria-pressed="${c.id === mine}"
       aria-label="${c.id.toUpperCase()}: ${esc(c.title)} by ${esc(c.artist)}${state}" aria-keyshortcuts="${i + 1}"
@@ -632,7 +633,7 @@ function viewGame(fresh) {
       <span class="letter" aria-hidden="true">${c.id.toUpperCase()}</span>
       <span class="ct">${esc(c.title)}</span>
       <span class="ca">${esc(c.artist)}</span>
-      ${reveal ? `<span class="pickers">${pickers.map((p) => `<span class="picker" title="${esc(p.name)}: ${ordinal(p.answerRank)}, ${secs(p.answerMs)}">${avatar(p, 'sm')}<small>${p.answerRank === 1 ? '⚡' : ''}${secs(p.answerMs)}</small></span>`).join('')}</span>` : ''}
+      ${c.pickedBy ? `<span class="pickers">${pickers.map((p) => `<span class="picker ${isNew(`pk${roundKey}`, `${c.id}:${p.id}`) ? 'pop' : ''}" title="${esc(p.name)}: ${ordinal(p.answerRank)}, ${secs(p.answerMs)}">${avatar(p, 'sm')}<small>${p.answerRank === 1 ? '⚡' : ''}${secs(p.answerMs)}</small></span>`).join('')}</span>` : ''}
     </button>`;
   }).join('');
 
@@ -1023,8 +1024,12 @@ function playClip(g, key) {
   preload.pause();
   playingKey = key;
   audio.volume = volume;
-  const offset = g.phase === 'question' ? Math.max(0, (now() - g.startedAt) / 1000) : 0;
-  try { audio.currentTime = offset < 25 ? offset : 0; } catch { /* metadata not loaded yet */ }
+  // The round's random point in the clip (same for everyone), plus how late we are.
+  const late = g.phase === 'question' ? Math.max(0, (now() - g.startedAt) / 1000) : 0;
+  const at = (g.clipOffsetMs || 0) / 1000 + late;
+  const seek = () => { try { audio.currentTime = at < 28 ? at : 0; } catch { /* not seekable yet */ } };
+  if (audio.readyState >= 1) seek();
+  else audio.addEventListener('loadedmetadata', seek, { once: true });
   audio.play().then(() => { $soundPrompt.hidden = true; }).catch(() => { $soundPrompt.hidden = false; });
 }
 
@@ -1270,17 +1275,33 @@ document.addEventListener('click', (e) => {
   }
   const el = e.target.closest('[data-action]');
   if (!el || el.disabled) return;
+  // Mouse/touch answers are handled on release (see below); a click only answers when it comes
+  // from the keyboard (Enter/Space on a focused choice: detail is 0), so sliding off cancels.
+  if (el.dataset.action === 'answer' && e.detail !== 0) return;
   const fn = actions[el.dataset.action];
   if (fn) fn(e, el);
 });
 
-// Answers register on press, not on click: other players' answers re-render the screen,
-// and a click whose button was replaced between press and release would be lost.
+// Answers count on release (your time is taken then). Slide off the button before releasing
+// to cancel; a scroll that starts on a choice never answers. We remember which choice was
+// pressed, not the button itself: other players' answers redraw the screen, and a plain
+// click whose button was redrawn between press and release would be lost.
+let press = null; // { id, x, y }
 document.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
   const el = e.target.closest('[data-action="answer"]');
-  if (el) actions.answer(e, el);
+  press = el ? { id: el.dataset.id, x: e.clientX, y: e.clientY } : null;
 });
+document.addEventListener('pointerup', (e) => {
+  const p = press;
+  press = null;
+  if (!p) return;
+  const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-action="answer"]');
+  if (!el || el.dataset.id !== p.id) return; // released somewhere else: cancelled
+  if (Math.hypot(e.clientX - p.x, e.clientY - p.y) > 24) return; // that was a scroll or a drag
+  actions.answer(e, el);
+});
+document.addEventListener('pointercancel', () => { press = null; }); // the browser took over (scrolling)
 
 // Pasting adds the songs right away (no button): the lobby re-renders whenever anyone
 // changes anything, so text waiting in the box would be at risk.

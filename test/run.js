@@ -12,7 +12,7 @@ import { blend, pickBalanced } from '../lib/blend.js';
 import { normalizeSpotifyTrack, trackKey, cleanTitle, extractTrackIds, shuffle } from '../lib/util.js';
 import { SpotifyClient } from '../lib/spotify.js';
 import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly } from '../lib/deezer.js';
-import { Room, makeChoices, COUNTDOWN_MS } from '../lib/room.js';
+import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS } from '../lib/room.js';
 import { isJapanese, romanizeKana, toEnglish } from '../lib/names.js';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -256,6 +256,45 @@ await test('falls back to other artists only when the artist has nothing else', 
   assert.equal(new Set(wrong.map((c) => c.title)).size, 3);
 });
 
+await test('wrong answers from the artist’s songs show exactly the answer’s artist name', () => {
+  const answer = T('Lemon', 'Kenshi Yonezu');
+  const artistSongs = [T('KICK BACK', '米津玄師'), T('Peace Sign', '米津玄師'), T('IRIS OUT', '米津玄師'), T('Lemon', '米津玄師')];
+  const wrong = wrongOnes(makeChoices(answer, [answer, ...lib('other', 20)], artistSongs));
+  assert.deepEqual(wrong.map((c) => c.artist), ['Kenshi Yonezu', 'Kenshi Yonezu', 'Kenshi Yonezu']);
+  assert.ok(!wrong.some((c) => c.title === 'Lemon'), 'never the answer itself');
+});
+
+await test('a Japanese artist name still finds the artist on Deezer (via the English name)', async () => {
+  const songs = await artistTracks({ title: 'Lemon', artists: ['米津玄師'], key: 'lemon|米津玄師' });
+  assert.ok(songs.length >= 20, `found ${songs.length}`);
+});
+
+await test('artist songs that arrive after the game started are used for later rounds', async () => {
+  const pick = (title, artist) => T(title, artist, { spotifyId: `${title}${artist}`.replace(/\W/g, '').padEnd(22, 'x').slice(0, 22) });
+  const lib1 = [pick('Song A', 'Band A'), pick('Song B', 'Band B'), pick('Song C', 'Band C'), pick('Song D', 'Band D'), ...lib('filler', 20)];
+  const slow = async (t) => {
+    await sleep(5600); // later than the 5-second limit before the game starts
+    return ['1', '2', '3', '4'].map((n) => T(`${t.artists[0]} hit ${n}`, t.artists[0]));
+  };
+  const room = new Room('SLW1', {
+    emit: () => {},
+    spotifyFor: () => ({ liked: async () => lib1, playlistTracks: async () => [] }),
+    deezer: { ...DEEZER_NONE, artistTracks: slow },
+    toEnglish: async (n) => n,
+  });
+  room.join({ id: 'a', name: 'A', spotify: true }, 'a');
+  room.setAudio('a', 'spotify');
+  room.setSources('a', { liked: true, likedTotal: lib1.length, playlists: [] });
+  room.setSettings('a', { rounds: 5 });
+  await room.start('a');
+  const later = room.game.rounds[2];
+  assert.equal(later.artistReady, false, 'not ready when the game started');
+  await sleep(800);
+  await room.refreshChoices(later);
+  assert.ok(later.choices.every((c) => c.artist === later.track.artists[0]), later.choices.map((c) => c.artist).join(' / '));
+  room.destroy();
+});
+
 await test('finds an artist’s songs on Deezer, by song id or by name', async () => {
   const byId = await artistTracks({ artists: ['Daft Punk'], deezerId: 3135553 });
   assert.ok(byId.length >= 20 && byId.every((t) => t.artists[0] === 'Daft Punk'));
@@ -414,6 +453,7 @@ const spotifyOnly = (owner) => Array.from({ length: 6 }, (_, i) =>
 
 await test('everyone on Spotify: songs without a clip still play, mid-song start positions', async () => {
   const room = audioRoom({ a: spotifyOnly('a'), b: spotifyOnly('b') }, { a: 'spotify', b: 'spotify' });
+  room.setSettings('a', { startAt: 'middle' });
   await room.start('a');
   assert.equal(room.state, 'playing', room.notice || '');
   assert.equal(room.game.rounds.length, 5);
@@ -657,7 +697,11 @@ await test('everyone sees who clicked first, in order, but not what they picked'
   const rank = Object.fromEntries(live.map((p) => [p.id, p.answerRank]));
   assert.deepEqual(rank, { me: 2, a: null, b: 1 });
   assert.ok(live.find((p) => p.id === 'me').answerMs >= live.find((p) => p.id === 'b').answerMs);
-  assert.ok(room.view('a').game.choices.every((c) => !('pickedBy' in c)), 'picks stay hidden during the song');
+  assert.ok(room.view('a').game.choices.every((c) => !('pickedBy' in c)), 'picks stay hidden from players still guessing');
+  const forB = room.view('b').game.choices;
+  assert.deepEqual(forB.find((c) => c.id === choices[0].id).pickedBy, ['b'], 'once you’ve answered, you see who picked what…');
+  assert.deepEqual(forB.find((c) => c.id === choices[1].id).pickedBy, ['me']);
+  assert.ok(forB.every((c) => !('correct' in c)), '…but not the right answer');
   room.answer('a', choices[2].id); // last one: reveal
   const v = room.view('me');
   assert.equal(v.game.phase, 'reveal');
@@ -737,6 +781,28 @@ await test('who has each song: any playlist (selected or not), Liked Songs, Deez
   assert.deepEqual(who(yellow), { Me: 'Road trip', Gus: '“Mix” (Deezer)' });
   assert.deepEqual(who(lemon), { Me: 'Liked Songs', Gus: 'pasted songs' });
   assert.ok(room.view('me').players.find((p) => p.id === 'me').known >= 3);
+  room.destroy();
+});
+
+await test('“Random” start: anywhere in the song, different every round, room left to guess', () => {
+  const room = new Room('RND1', { emit: () => {}, spotifyFor: () => null });
+  assert.equal(room.settings.startAt, 'random', 'Random is the default');
+  room.join({ id: 'h', name: 'H', spotify: false }, 'h');
+  const song = { durationMs: 200_000 };
+  const latest = 200_000 - (15_000 + REVEAL_MS + 5000);
+  const starts = Array.from({ length: 300 }, () => room.startPosition(song));
+  assert.ok(starts.every((s) => s >= 0 && s <= latest), 'never too late to finish the round');
+  assert.ok(Math.min(...starts) < latest * 0.15 && Math.max(...starts) > latest * 0.85, 'covers the whole song');
+  assert.ok(new Set(starts).size > 250, 'a different point each time');
+  const clips = Array.from({ length: 100 }, () => room.clipOffset());
+  assert.ok(clips.every((c) => c >= 0 && c <= 30_000 - 15_000 - 3000) && new Set(clips).size > 50, 'clips start at random points too');
+  room.setSettings('h', { startAt: 'intro' });
+  assert.equal(room.startPosition(song), 0);
+  assert.equal(room.clipOffset(), 0);
+  room.setSettings('h', { startAt: 'middle' });
+  assert.ok(room.startPosition(song) >= 50_000 && room.clipOffset() === 0);
+  room.setSettings('h', { startAt: 'nonsense' });
+  assert.equal(room.settings.startAt, 'middle', 'unknown values are ignored');
   room.destroy();
 });
 
