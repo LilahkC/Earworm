@@ -665,6 +665,81 @@ await test('everyone sees who clicked first, in order, but not what they picked'
   room.destroy();
 });
 
+console.log('♥ save, and who has each song');
+
+await test('♥ save uses Spotify’s save endpoint, falling back to the newer library one', async () => {
+  const client = new SpotifyClient({ accessToken: 'x', expiresAt: Date.now() + 1e6 }, 'id');
+  const calls = [];
+  client.request = async (method, url) => {
+    calls.push(`${method} ${url}`);
+    if (url.startsWith('/me/tracks')) throw Object.assign(new Error('gone'), { status: 404 });
+    return {};
+  };
+  await client.saveTrack('4cOdK2wGLETKBW3PvgPWqT');
+  assert.deepEqual(calls, ['PUT /me/tracks?ids=4cOdK2wGLETKBW3PvgPWqT', 'PUT /me/library?uris=spotify%3Atrack%3A4cOdK2wGLETKBW3PvgPWqT']);
+  await assert.rejects(client.saveTrack('bad id'));
+});
+
+await test('♥ save: only revealed songs, only Spotify players, Deezer songs looked up first', async () => {
+  const saved = [];
+  const client = {
+    liked: async () => [T('Rolling in the Deep', 'Adele', { spotifyId: 'a'.repeat(22) }), T('Halo', 'Beyoncé'), T('Yellow', 'Coldplay', { spotifyId: 'c'.repeat(22) })],
+    playlistTracks: async () => [],
+    searchTrack: async () => ({ spotifyId: 'f'.repeat(22) }),
+    saveTrack: async (id) => saved.push(id),
+  };
+  const room = new Room('LIK1', { emit: () => {}, spotifyFor: (pid) => (pid === 'me' ? client : null), deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n });
+  room.join({ id: 'me', name: 'Me', spotify: true }, 'me');
+  room.join({ id: 'guest', name: 'Gus', spotify: false }, 'guest');
+  room.setAudio('me', 'spotify');
+  room.setAudio('guest', 'spotify'); // a guest can't claim Spotify: stays on clips
+  room.setSources('me', { liked: true, likedTotal: 3, playlists: [] });
+  room.setSettings('me', { rounds: 5 });
+  await room.start('me');
+  assert.equal((await room.likeTrack('me', 0)).ok, false, 'not during the countdown');
+  await sleep(COUNTDOWN_MS + 100);
+  assert.match((await room.likeTrack('me', 0)).error, /Wait for the answer/);
+  room.answer('me', room.game.rounds[0].choices[0].id);
+  room.answer('guest', room.game.rounds[0].choices[0].id);
+  assert.equal(room.game.phase, 'reveal');
+  assert.match((await room.likeTrack('guest', 0)).error, /Log in with Spotify/);
+  const res = await room.likeTrack('me', 0);
+  assert.equal(res.ok, true, res.error);
+  const id = room.game.rounds[0].track.spotifyId;
+  assert.equal(saved.at(-1), id);
+  assert.match(id, /^[A-Za-z0-9]{22}$/);
+  room.destroy();
+});
+
+await test('who has each song: any playlist (selected or not), Liked Songs, Deezer, pasted', async () => {
+  const lemon = T('Lemon', 'Kenshi Yonezu', { spotifyId: 'L'.repeat(22) });
+  const halo = T('Halo', 'Beyoncé', { spotifyId: 'H'.repeat(22) });
+  const yellow = T('Yellow', 'Coldplay');
+  const pages = {
+    me: [{ source: 'Liked Songs', tracks: [lemon] }, { source: 'Road trip', tracks: [halo, yellow] }], // Road trip isn't selected
+    ana: [{ source: 'Liked Songs', tracks: [halo] }],
+  };
+  const client = (pid) => ({
+    liked: async () => [lemon, halo, yellow],
+    playlistTracks: async () => [],
+    libraryPages: async function* () { for (const p of pages[pid] || []) yield p; },
+  });
+  const deezer = { ...DEEZER_NONE, pages: async function* () { yield [yellow]; } };
+  const room = new Room('HAS1', { emit: () => {}, spotifyFor: client, deezer, indexPace: { spotify: 1, deezer: 1 }, toEnglish: async (n) => n });
+  room.join({ id: 'me', name: 'Me', spotify: true }, 'me');
+  room.join({ id: 'ana', name: 'Ana', spotify: true }, 'ana');
+  room.join({ id: 'gus', name: 'Gus', spotify: false }, 'gus');
+  room.indexDeezerList(room.players.get('gus'), { id: '9', kind: 'playlist', name: 'Mix', loved: false });
+  room.addPasted('gus', `https://open.spotify.com/track/${'L'.repeat(22)}`);
+  for (let i = 0; i < 50 && room.indexing; i++) await sleep(20);
+  const who = (t) => Object.fromEntries(room.holdersOf(t).map((h) => [h.name, h.where.sort().join(', ')]));
+  assert.deepEqual(who(halo), { Me: 'Road trip', Ana: 'Liked Songs' });
+  assert.deepEqual(who(yellow), { Me: 'Road trip', Gus: '“Mix” (Deezer)' });
+  assert.deepEqual(who(lemon), { Me: 'Liked Songs', Gus: 'pasted songs' });
+  assert.ok(room.view('me').players.find((p) => p.id === 'me').known >= 3);
+  room.destroy();
+});
+
 await test('a player without Spotify cannot claim full-song playback', () => {
   const room = new Room('AUD2', { emit: () => {}, spotifyFor: () => null });
   room.join({ id: 'g', name: 'Guest', spotify: false }, 'g');

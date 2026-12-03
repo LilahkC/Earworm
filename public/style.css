@@ -174,6 +174,20 @@ body.at-home .wall { opacity: .22; }
 .uri { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
 .uri code { font-size: .8rem; word-break: break-all; }
 .host-banner { margin-bottom: 16px; }
+/* who has the song, ♥ save */
+.holders { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
+.holders .label { margin-right: 2px; }
+.holder { display: inline-flex; align-items: center; gap: 6px; font-size: .78rem; padding: 3px 10px; border-radius: 999px; background: rgba(255, 255, 255, .07); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.holder i { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.save-row { margin-top: 12px; }
+.save-btn.saved { background: rgba(30, 215, 96, .16); border-color: var(--spotify); color: var(--spotify); }
+.save-btn.mini { width: 34px; height: 34px; padding: 0; border-radius: 50%; font-size: 1rem; }
+.track-grid li { position: relative; }
+.card-save { position: absolute; top: 8px; right: 8px; }
+.card-save .save-btn { background: rgba(18, 13, 26, .85); }
+.track-grid .also { color: var(--lime); opacity: .85; }
+.src.known { opacity: .8; }
+
 /* who clicked first */
 ol.answered-row { list-style: none; padding: 0; margin: 10px 0 0; }
 .buzz { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 4px; border-radius: 999px; background: rgba(27, 20, 39, .85); border: 1px solid var(--line); font-size: .8rem; }

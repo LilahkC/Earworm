@@ -365,6 +365,11 @@ io.on('connection', (socket) => {
   socket.on('settings:set', (settings) => room?.setSettings(s.playerId, settings));
   socket.on('game:start', () => room?.start(s.playerId));
   socket.on('answer', ({ choiceId } = {}) => room?.answer(s.playerId, choiceId));
+  socket.on('track:like', async ({ index } = {}, ack) => {
+    if (typeof ack !== 'function') return;
+    if (!room) return ack({ ok: false, error: 'Join a room first.' });
+    ack(await room.likeTrack(s.playerId, Number(index)));
+  });
   socket.on('game:lobby', () => room?.backToLobby(s.playerId));
   socket.on('disconnect', () => {
     leaveCurrent(false);

@@ -20,6 +20,8 @@ const S = {
   accent: PALETTE[0], // color of the current round (from the album cover once revealed)
   viewKey: null,
   seen: new Set(), // ids already shown (players, answers), to animate only newcomers
+  saved: new Set(), // songs saved to Liked Songs this visit
+  saving: new Set(),
 };
 
 const ROUND_OPTIONS = [5, 10, 15, 20];
@@ -71,6 +73,32 @@ function isNew(scope, id) {
   if (S.seen.has(k)) return false;
   S.seen.add(k);
   return true;
+}
+
+/** Everyone who has the song somewhere in their library (any playlist, Liked Songs, Deezer…). */
+function holdersLine(holders) {
+  if (!holders?.length) return '';
+  return `<div class="holders"><span class="label">Also in</span>${holders.map((h) => `
+    <span class="holder" title="${esc(h.name)} has it in: ${esc(h.where.join(', '))}${h.more ? ` and ${h.more} more` : ''}">
+      <i style="background:${colorOf(h.id)}"></i><b>${esc(h.name)}</b> · ${esc(h.where.join(', '))}${h.more ? ` +${h.more}` : ''}
+    </span>`).join('')}</div>`;
+}
+
+const savedKey = (t) => `${t.title}|${t.artists?.[0]}`;
+const spotifyLink = (t) => (t.spotifyId
+  ? `https://open.spotify.com/track/${encodeURIComponent(t.spotifyId)}`
+  : `https://open.spotify.com/search/${encodeURIComponent(`${t.title} ${t.artists?.[0] || ''}`)}`);
+
+/** ♥ Save to your Spotify Liked Songs (Spotify players), or open it in Spotify (everyone else). */
+function saveButton(t, index, small = false) {
+  if (!S.me?.spotify) {
+    return `<a class="btn btn-small btn-ghost save-btn" target="_blank" rel="noopener" href="${spotifyLink(t)}" title="Open it in Spotify to like it there">Open in Spotify ↗</a>`;
+  }
+  const saved = S.saved.has(savedKey(t));
+  const busy = S.saving.has(savedKey(t));
+  return `<button class="btn btn-small save-btn ${saved ? 'saved' : ''} ${small ? 'mini' : ''}" data-action="like" data-index="${index}"
+    aria-pressed="${saved}" ${saved || busy ? 'aria-disabled="true"' : ''} title="${saved ? 'In your Liked Songs' : 'Save to your Spotify Liked Songs'}">
+    ${saved ? '♥ Saved' : busy ? '…' : small ? '♡' : '♡ Save to Liked'}</button>`;
 }
 
 /** At the reveal: who clicked first (right or wrong), and the fastest right answer if that's someone else. */
@@ -287,6 +315,7 @@ function viewLobby() {
                     : p.spotify ? '<span class="badge" title="Hears 30-second clips">Clips</span>' : ''}
                 </div>
                 <div class="src">${p.connected ? esc(sourceSummary(p)) : 'Reconnecting…'}</div>
+                ${p.known ? `<div class="src known" title="Songs of ${esc(p.name)}’s library read so far, to show who has each song">🔎 ${fmt(p.known)} songs of their library known</div>` : ''}
               </div>
               ${kickButton(p)}
             </li>`).join('')}
@@ -568,7 +597,9 @@ function viewGame(fresh) {
       <div class="from">${owners}</div>
       <h2 class="reveal-title">${esc(t.title)}</h2>
       <div class="muted">${esc(t.artists.join(', '))}${t.album ? ` · <span class="small">${esc(t.album)}</span>` : ''}</div>
-      ${firstLine(r.players, reveal.results)}`;
+      ${holdersLine(reveal.holders)}
+      ${firstLine(r.players, reveal.results)}
+      <div class="save-row">${saveButton(t, g.index)}</div>`;
   } else {
     // In the order they clicked: who buzzed first, and how fast (not what they picked).
     const answered = byAnswerOrder(r.players);
@@ -661,8 +692,10 @@ function viewFinal(fresh) {
             : `https://open.spotify.com/search/${encodeURIComponent(`${t.title} ${t.artists[0]}`)}`}" aria-label="${esc(t.title)} by ${esc(t.artists.join(', '))}, open in Spotify">
             ${t.image ? `<img src="${esc(t.image)}" alt="" loading="lazy">` : '<span class="ph"></span>'}
             <span class="tn">${i + 1}</span>
-            <span class="meta"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artists.join(', '))}</span><span class="s">from ${esc(t.from.join(' & '))}</span></span>
+            <span class="meta"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artists.join(', '))}</span><span class="s">from ${esc(t.from.join(' & '))}</span>
+              ${t.holders?.length ? `<span class="s also" title="${esc(t.holders.map((h) => `${h.name}: ${h.where.join(', ')}`).join(' · '))}">also in ${esc(t.holders.map((h) => h.name).join(', '))}’s library</span>` : ''}</span>
           </a>
+          ${S.me?.spotify ? `<span class="card-save">${saveButton(t, i, true)}</span>` : ''}
         </li>`).join('')}</ul>
     </section>
   </div>`;
@@ -1158,6 +1191,28 @@ const actions = {
     render();
   },
   'paste-clear'() { socket.emit('pasted:clear'); },
+  like(e, el) {
+    e.preventDefault();
+    const g = S.room?.game;
+    const index = Number(el.dataset.index);
+    const t = S.room?.state === 'final' ? S.room.final?.tracks?.[index] : g?.reveal?.track;
+    if (!t) return;
+    const key = savedKey(t);
+    if (S.saved.has(key) || S.saving.has(key)) return;
+    S.saving.add(key);
+    render();
+    socket.emit('track:like', { index }, (res) => {
+      S.saving.delete(key);
+      if (res?.ok) {
+        S.saved.add(key);
+        toast(`♥ “${t.title}” is in your Liked Songs`);
+        announce(`${t.title} saved to your Liked Songs.`);
+      } else {
+        toast(res?.error || 'Couldn’t save it.', 6000);
+      }
+      render();
+    });
+  },
   kick(e, el) {
     const name = el.dataset.name;
     if (!confirm(`Remove ${name} from the room?\n\nAll of ${name}’s songs leave the game too, and ${name} can’t come back to this room.`)) return;
