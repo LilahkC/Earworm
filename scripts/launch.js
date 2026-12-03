@@ -7,12 +7,12 @@
 //
 // Usage:  node scripts/launch.js           public link for friends anywhere
 //         node scripts/launch.js --local   only this computer (http://127.0.0.1:3000)
+// Earworm.exe is this same script, bundled with the server and the game's pages.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { APP_DIR, DATA_DIR, IS_EXE } from '../lib/paths.js';
 
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = String(process.env.PORT || 3000);
 const LOCAL = process.argv.includes('--local');
 const NO_OPEN = process.argv.includes('--no-open');
@@ -30,12 +30,23 @@ function stopAll(code = 0) {
 process.on('SIGINT', () => stopAll(0));
 process.on('SIGTERM', () => stopAll(0));
 
+/** Something went wrong: in Earworm.exe, keep the window open so the message can be read. */
+async function fatal(message) {
+  say(`\n${message}`);
+  if (IS_EXE && process.stdin.isTTY) {
+    say('Press Enter to close.');
+    await new Promise((r) => process.stdin.once('data', r));
+  }
+  stopAll(1);
+}
+
 // ---------------------------------------------------------------- 1. dependencies
 
 function ensureDeps() {
-  if (fs.existsSync(path.join(root, 'node_modules', 'express')) && fs.existsSync(path.join(root, 'node_modules', 'socket.io'))) return;
+  if (IS_EXE) return; // bundled inside the exe
+  if (fs.existsSync(path.join(APP_DIR, 'node_modules', 'express')) && fs.existsSync(path.join(APP_DIR, 'node_modules', 'socket.io'))) return;
   say('Installing what the game needs (first run only)…');
-  const r = spawnSync('npm install --omit=dev --no-fund --no-audit', { cwd: root, stdio: 'inherit', shell: true });
+  const r = spawnSync('npm install --omit=dev --no-fund --no-audit', { cwd: APP_DIR, stdio: 'inherit', shell: true });
   if (r.status !== 0) {
     say('npm install failed. Check your internet connection and run this again.');
     process.exit(1);
@@ -45,10 +56,10 @@ function ensureDeps() {
 function clientIdConfigured() {
   if (process.env.SPOTIFY_CLIENT_ID !== undefined) return !!process.env.SPOTIFY_CLIENT_ID;
   try {
-    if (/^SPOTIFY_CLIENT_ID=\s*\S+/m.test(fs.readFileSync(path.join(root, '.env'), 'utf8'))) return true;
+    if (/^SPOTIFY_CLIENT_ID=\s*\S+/m.test(fs.readFileSync(path.join(DATA_DIR, '.env'), 'utf8'))) return true;
   } catch { /* no .env */ }
   try {
-    return !!JSON.parse(fs.readFileSync(path.join(root, 'config.json'), 'utf8')).spotifyClientId;
+    return !!JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'config.json'), 'utf8')).spotifyClientId;
   } catch {
     return false;
   }
@@ -56,7 +67,7 @@ function clientIdConfigured() {
 
 // ---------------------------------------------------------------- 2. tunnel
 
-const TOOLS = path.join(root, '.tools');
+const TOOLS = path.join(DATA_DIR, '.tools');
 const localBin = path.join(TOOLS, isWin ? 'cloudflared.exe' : 'cloudflared');
 
 function hasCommand(cmd) {
@@ -111,10 +122,7 @@ function openTunnel(bin) {
     t.on('error', reject);
     t.on('exit', (code) => {
       if (!done) reject(new Error(`cloudflared exited (${code})`));
-      else {
-        say('\nThe public link closed (tunnel stopped). Run the launcher again to get a new one.');
-        stopAll(1);
-      }
+      else fatal('The public link closed (tunnel stopped). Start Earworm again to get a new one.');
     });
     setTimeout(() => !done && reject(new Error('no public link after 45 s')), 45_000);
   });
@@ -122,18 +130,12 @@ function openTunnel(bin) {
 
 // ---------------------------------------------------------------- 4. server + browser
 
-function startServer(baseUrl) {
-  const s = spawn(process.execPath, ['server.js'], {
-    cwd: root,
-    stdio: ['ignore', 'pipe', 'inherit'],
-    env: { ...process.env, PORT, BASE_URL: baseUrl },
-  });
-  children.push(s);
-  s.stdout.on('data', () => {}); // the banner below replaces the server's own startup lines
-  s.on('exit', (code) => {
-    say(`\nThe game server stopped (exit ${code}).`);
-    stopAll(code ?? 1);
-  });
+/** The game server runs in this same process (so Earworm.exe is a single program). */
+async function startServer(baseUrl) {
+  process.env.PORT = PORT;
+  process.env.BASE_URL = baseUrl;
+  process.env.EARWORM_LAUNCHER = '1'; // the server leaves the startup message to the banner below
+  await import('../server.js');
 }
 
 async function waitFor(url, ms) {
@@ -167,6 +169,7 @@ function copy(text) {
 
 // ---------------------------------------------------------------- go
 
+async function main() {
 say(lime(bold('\n  ◉ Earworm\n')));
 ensureDeps();
 const localUrl = `http://127.0.0.1:${PORT}`;
@@ -180,10 +183,9 @@ if (!LOCAL) {
   }
 }
 
-startServer(baseUrl);
+await startServer(baseUrl);
 if (!(await waitFor(`http://127.0.0.1:${PORT}/api/me`, 15_000))) {
-  say('The game server didn’t start. Is something else already using port ' + PORT + '?');
-  stopAll(1);
+  await fatal(`The game server didn’t start. Is something else already using port ${PORT}?`);
 }
 if (baseUrl.startsWith('https://')) {
   say('Waiting for the public link to come online…');
@@ -206,5 +208,8 @@ if (!clientIdConfigured()) {
   say('  The friends link changes every launch, so add the new one each time. Your own login on this computer always works.');
 }
 say('');
-say('  Keep this window open while you play. Press Ctrl+C to stop.');
+say(`  Keep this window open while you play. ${IS_EXE ? 'Close it' : 'Press Ctrl+C'} to stop.`);
 openBrowser(localUrl);
+}
+
+main().catch((e) => fatal(`Something went wrong: ${e.message}`));

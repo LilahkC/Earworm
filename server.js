@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { Server } from 'socket.io';
 import { createPkce, authorizeUrl, exchangeCode, SpotifyClient, hasStreaming } from './lib/spotify.js';
@@ -9,9 +8,11 @@ import { Room } from './lib/room.js';
 import { chartTracks } from './lib/deezer.js';
 import { uid, roomCode, cleanName } from './lib/util.js';
 
-const ROOT = path.dirname(fileURLToPath(import.meta.url));
+import { APP_DIR, DATA_DIR, prepareAppFiles } from './lib/paths.js';
+
+prepareAppFiles(); // as Earworm.exe: unpack the game files (once)
 try {
-  process.loadEnvFile(path.join(ROOT, '.env'));
+  process.loadEnvFile(path.join(DATA_DIR, '.env'));
 } catch {
   /* no .env file: rely on real environment variables */
 }
@@ -23,7 +24,7 @@ const LOCAL_URL = `http://127.0.0.1:${PORT}`;
 const BASE_URL = (process.env.BASE_URL || process.env.RENDER_EXTERNAL_URL || LOCAL_URL).replace(/\/$/, '');
 // Spotify Client ID: committed in config.json (not a secret: it appears in every login link),
 // set from the host's setup page. A SPOTIFY_CLIENT_ID environment variable overrides it.
-const CONFIG_FILE = path.join(ROOT, 'config.json');
+const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 function readConfig() {
   try {
     return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
@@ -33,7 +34,7 @@ function readConfig() {
 }
 let CLIENT_ID = process.env.SPOTIFY_CLIENT_ID !== undefined ? process.env.SPOTIFY_CLIENT_ID : readConfig().spotifyClientId || '';
 const SECURE = BASE_URL.startsWith('https://');
-const PUBLIC_DIR = path.join(ROOT, 'public');
+const PUBLIC_DIR = path.join(APP_DIR, 'public');
 const LOGOUT_AFTER_LEAVING_MS = 2 * 60 * 1000;
 
 // ---------- who is the host? ----------
@@ -91,7 +92,8 @@ const validSid = (sid) => typeof sid === 'string' && /^[\w-]{24,64}$/.test(sid);
 // ---------- rooms ----------
 
 const rooms = new Map();
-const io = new Server({ serveClient: true });
+// The browser script is shipped in public/vendor (so it also works inside Earworm.exe).
+const io = new Server({ serveClient: false });
 
 const spotifyFor = (playerId) => {
   const s = sessionsByPlayer.get(playerId);
@@ -365,7 +367,13 @@ io.on('connection', (socket) => {
   });
 });
 
+server.on('error', (e) => {
+  console.error(e.code === 'EADDRINUSE' ? `Port ${PORT} is already in use: is Earworm already running?` : `Server error: ${e.message}`);
+  if (!process.env.EARWORM_LAUNCHER) process.exit(1); // the launcher shows the message and keeps its window open
+});
+
 server.listen(PORT, () => {
+  if (process.env.EARWORM_LAUNCHER) return; // the launcher prints its own banner
   console.log(`Earworm running at ${LOCAL_URL}${BASE_URL !== LOCAL_URL ? ` (friends: ${BASE_URL})` : ''}`);
   if (!CLIENT_ID) console.log('Spotify isn’t set up yet: open the game on this computer to do it (once).');
 });

@@ -12,11 +12,24 @@ A multiplayer guess-the-song game. Everyone brings their music (Spotify, Deezer 
 
 ## Play (Windows)
 
+### The easy way: Earworm.exe
+
+1. Download **Earworm.exe**, a single file of about 90 MB. Nothing else to install.
+2. Double-click it.
+
+Windows may say "Windows protected your PC", because the exe isn't signed. Click **More info → Run anyway**. The first launch downloads Cloudflare's free tunnel tool, which takes a minute. The game keeps its settings in `%LOCALAPPDATA%\Earworm`.
+
+To make the exe yourself (from the source, with Node.js installed): `npm install`, then `npm run build:exe`. The result is in `dist\Earworm.exe`.
+
+### From the source
+
 1. Install **Node.js** (LTS) from <https://nodejs.org>.
 2. Download this repository (green **Code** button → **Download ZIP**, then unzip it, or `git clone`).
 3. Double-click **`Start Earworm.cmd`**.
 
 The first launch installs what the game needs and downloads Cloudflare's free tunnel tool. That takes a minute.
+
+### Then
 
 The window then shows two links:
 
@@ -67,4 +80,6 @@ npm start         # server only, http://127.0.0.1:3000
 | `lib/deezer.js` | 30-second clips, Deezer profiles/playlists, artist songs, public song-link look-up |
 | `lib/names.js` | Japanese artist names in English (MusicBrainz, kana romanization) |
 | `public/` | The game page (vanilla JS), visual effects, Spotify web player |
-| `scripts/launch.js` | One-click host: dependencies, tunnel, server, browser |
+| `scripts/launch.js` | One-click host: dependencies, tunnel, server, browser (also the exe's entry point) |
+| `scripts/build-exe.js` | Builds `dist/Earworm.exe` (Node single executable with the game embedded) |
+| `lib/paths.js` | Where game files and settings live (project folder, or `%LOCALAPPDATA%\Earworm` for the exe) |
