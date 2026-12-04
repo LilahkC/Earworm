@@ -17,9 +17,20 @@
     // Spotify only sends people back to addresses registered in the app's dashboard, and each
     // Earworm game has its own address (a new tunnel link at every launch). So every login is
     // registered with this one fixed page, and the game's address travels in the OAuth `state`
-    // ("<random>~<base64url of the game's address>"). This page only forwards the browser back
-    // to that game, which finishes the login itself (PKCE: the code is useless without the
-    // secret the game kept). Only Earworm-style addresses are accepted.
+    // ("<random>~<base64url of the game's address>~<host id>~<host's signature of the address>").
+    // This page only forwards the browser back to that game, which finishes the login itself
+    // (PKCE: the code is useless without the secret the game kept). Only Earworm-style
+    // addresses are accepted.
+    //
+    // Remembering logins: this page's address never changes, so it keeps one random secret per
+    // browser. When the game's host signed its address (proving the address is really that
+    // host's), it gets a key for this browser, HMAC(secret, host id), and keeps the login under
+    // it. Next time, ../remember/ gives the host the same key and the player is logged in.
+    function allowedOrigin(origin) {
+      return /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(origin) || // Earworm launcher links
+        /^https:\/\/[a-z0-9-]+\.onrender\.com$/.test(origin) || // Render deploys
+        /^http:\/\/(127\.0\.0\.1|localhost):\d{2,5}$/.test(origin); // the host's own computer
+    }
     function relayTarget(search) {
       var q = new URLSearchParams(search);
       var part = (q.get('state') || '').split('~')[1] || '';
@@ -29,15 +40,68 @@
       } catch (e) {
         return null;
       }
-      var allowed =
-        /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(origin) || // Earworm launcher links
-        /^https:\/\/[a-z0-9-]+\.onrender\.com$/.test(origin) || // Render deploys
-        /^http:\/\/(127\.0\.0\.1|localhost):\d{2,5}$/.test(origin); // the host's own computer
-      return allowed ? origin + '/callback' + search : null;
+      return allowedOrigin(origin) ? origin + '/callback' + search : null;
     }
+
+    function fromB64url(s) {
+      var b = atob(s.replace(/-/g, '+').replace(/_/g, '/'));
+      var a = new Uint8Array(b.length);
+      for (var i = 0; i < b.length; i++) a[i] = b.charCodeAt(i);
+      return a;
+    }
+    function toB64url(bytes) {
+      var s = '';
+      for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+      return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+    // The host id is the host's public key; it signs the game addresses it sends here.
+    function signedByHost(hostId, origin, sig) {
+      return crypto.subtle.importKey('spki', fromB64url(hostId), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify'])
+        .then(function (key) {
+          return crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, fromB64url(sig), new TextEncoder().encode('earworm-origin:' + origin));
+        });
+    }
+    function deviceSecret(create) {
+      try {
+        var s = localStorage.getItem('earworm-device');
+        if (!s && create) {
+          var b = new Uint8Array(32);
+          crypto.getRandomValues(b);
+          s = toB64url(b);
+          localStorage.setItem('earworm-device', s);
+        }
+        return s;
+      } catch (e) {
+        return null; // storage blocked: no remembering
+      }
+    }
+    function hostKey(secret, hostId) {
+      return crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+        .then(function (key) { return crypto.subtle.sign('HMAC', key, new TextEncoder().encode('earworm-host:' + hostId)); })
+        .then(function (sig) { return toB64url(new Uint8Array(sig)); });
+    }
+
     var target = relayTarget(location.search);
-    if (target) location.replace(target);
-    else document.getElementById('msg').innerHTML = 'This login link isn’t from an <b>Earworm</b> game. Start the login again from the game.';
+    if (!target) {
+      document.getElementById('msg').innerHTML = 'This login link isn’t from an <b>Earworm</b> game. Start the login again from the game.';
+    } else {
+      var q = new URLSearchParams(location.search);
+      var parts = (q.get('state') || '').split('~');
+      var origin = target.slice(0, target.indexOf('/callback'));
+      var hostId = parts[2] || '';
+      var sig = parts[3] || '';
+      var done = function (key) { location.replace(key ? target + '&ew_key=' + key : target); };
+      if (q.get('code') && hostId && sig && typeof crypto !== 'undefined' && crypto.subtle) {
+        signedByHost(hostId, origin, sig)
+          .then(function (ok) {
+            var secret = ok && deviceSecret(true);
+            return secret ? hostKey(secret, hostId).then(done) : done(null);
+          })
+          .catch(function () { done(null); });
+      } else {
+        done(null);
+      }
+    }
   </script>
 </body>
 </html>

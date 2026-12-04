@@ -20,11 +20,12 @@ const S = {
   accent: PALETTE[0], // color of the current round (from the album cover once revealed)
   viewKey: null,
   seen: new Set(), // ids already shown (players, answers), to animate only newcomers
-  saved: new Set(), // songs saved to Liked Songs this visit
+  saved: new Map(), // ♥ clicks this visit: song → in Liked Songs or not (wins over what the game knew)
   saving: new Set(),
 };
 
-const ROUND_OPTIONS = [5, 10, 15, 20];
+const ROUND_OPTIONS = [5, 10, 15, 20]; // quick picks; any number up to MAX_ROUNDS can be typed
+const MAX_ROUNDS = 50;
 const TIME_OPTIONS = [10, 15, 20, 30];
 const COLORS = ['#d4ff3a', '#ff5d73', '#5ce1e6', '#ffb347', '#b18cff', '#7dffa1', '#ff8fd8', '#ffe45c'];
 const CHART_COLOR = '#8c7fa3';
@@ -85,6 +86,8 @@ function holdersLine(holders) {
 }
 
 const savedKey = (t) => `${t.title}|${t.artists?.[0]}`;
+/** In my Liked Songs: my own ♥ clicks first, else what the game found out. */
+const isSaved = (t) => (S.saved.has(savedKey(t)) ? S.saved.get(savedKey(t)) : !!t.inMyLiked);
 const spotifyLink = (t) => (t.spotifyId
   ? `https://open.spotify.com/track/${encodeURIComponent(t.spotifyId)}`
   : `https://open.spotify.com/search/${encodeURIComponent(`${t.title} ${t.artists?.[0] || ''}`)}`);
@@ -94,11 +97,12 @@ function saveButton(t, index, small = false) {
   if (!S.me?.spotify) {
     return `<a class="btn btn-small btn-ghost save-btn" target="_blank" rel="noopener" href="${spotifyLink(t)}" title="Open it in Spotify to like it there">Open in Spotify ↗</a>`;
   }
-  const saved = S.saved.has(savedKey(t));
+  const saved = isSaved(t);
   const busy = S.saving.has(savedKey(t));
+  const label = saved ? `In your Liked Songs. Click to remove “${t.title}”` : `Save “${t.title}” to your Spotify Liked Songs`;
   return `<button class="btn btn-small save-btn ${saved ? 'saved' : ''} ${small ? 'mini' : ''}" data-action="like" data-index="${index}"
-    aria-pressed="${saved}" ${saved || busy ? 'aria-disabled="true"' : ''} title="${saved ? 'In your Liked Songs' : 'Save to your Spotify Liked Songs'}">
-    ${saved ? '♥ Saved' : busy ? '…' : small ? '♡' : '♡ Save to Liked'}</button>`;
+    aria-pressed="${saved}" ${busy ? 'aria-disabled="true"' : ''} title="${esc(label)}" aria-label="${esc(label)}">
+    ${busy ? '…' : saved ? (small ? '♥' : '♥ Saved') : small ? '♡' : '♡ Save to Liked'}</button>`;
 }
 
 /** At the reveal: who clicked first (right or wrong), and the fastest right answer if that's someone else. */
@@ -152,14 +156,14 @@ function homeCard() {
   return viewPlay();
 }
 
-/** Spotify login gate: shown on every visit, nothing is remembered between visits. */
+/** Spotify login gate: the first time. After that, the host remembers you (until you log out). */
 function viewLogin() {
   const code = S.pendingCode;
   return `<section class="card join-card glass">
     <div class="tt-slot tt-home" data-turntable></div>
     <div style="text-align:center">
       <h2 style="font-size:1.6rem">${code ? `Join room ${esc(code)}` : 'Let’s play'}</h2>
-      <p class="muted small" style="margin:8px 0 0">Log in with Spotify to bring your playlists and liked songs. You log in each time you come, and nothing is remembered once you leave.</p>
+      <p class="muted small" style="margin:8px 0 0">Log in with Spotify to bring your playlists and liked songs. Log in once: next time, the host’s link logs you in by itself. “Log out” makes the host forget you.</p>
     </div>
     <a class="btn btn-spotify btn-big" href="${loginHref()}">${spotifyIcon()} Log in with Spotify</a>
     ${S.joinError ? `<div class="notice">${esc(S.joinError)}</div>` : ''}
@@ -258,8 +262,9 @@ function spotifyBox(sp, configured) {
   if (sp) {
     return `<div class="spotify-box">
       ${sp.image ? `<img class="avatar" src="${esc(sp.image)}" alt="" referrerpolicy="no-referrer">` : `<span class="avatar" style="background:var(--spotify)" aria-hidden="true">♫</span>`}
-      <div class="spacer"><div class="small muted">Logged in to Spotify</div><b>${esc(sp.name)}</b></div>
-      <button class="btn btn-small btn-ghost" data-action="spotify-logout">Log out</button>
+      <div class="spacer"><div class="small muted">Logged in to Spotify</div><b>${esc(sp.name)}</b>
+        ${S.me?.remembered ? '<div class="small muted">Remembered: you’ll be logged in automatically next time. Log out to be forgotten.</div>' : ''}</div>
+      <button class="btn btn-small btn-ghost" data-action="spotify-logout" ${S.me?.remembered ? 'title="Log out and forget this login on this host"' : ''}>Log out</button>
     </div>`;
   }
   if (!configured) {
@@ -489,6 +494,24 @@ function blendMosaic(r, contributors, useCharts) {
   return `<div class="mosaic" role="img" aria-label="${tiles.length} sources in the mix">${shown.join('')}${more > 0 ? `<div class="tile more">+${more}</div>` : ''}</div>`;
 }
 
+/** Any number of rounds, typed by the host (the buttons are quick picks). */
+function roundsBox(r, host) {
+  const custom = !ROUND_OPTIONS.includes(r.settings.rounds);
+  const typing = document.activeElement?.id === 'set-rounds-custom' && S.roundsDraft != null;
+  const value = typing ? S.roundsDraft : custom ? r.settings.rounds : '';
+  return `<input type="number" id="set-rounds-custom" class="rounds-custom ${custom ? 'on' : ''}" min="1" max="${MAX_ROUNDS}" step="1" inputmode="numeric"
+    value="${esc(String(value))}" placeholder="…" ${host ? '' : 'disabled'} aria-label="Other number of rounds, 1 to ${MAX_ROUNDS}" title="Any number from 1 to ${MAX_ROUNDS}">`;
+}
+
+let roundsTimer = null;
+function submitRounds(text) {
+  clearTimeout(roundsTimer);
+  if (String(text).trim() === '') return;
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 1 || n > MAX_ROUNDS) return toast(`Pick a number of rounds from 1 to ${MAX_ROUNDS}.`);
+  if (n !== S.room?.settings.rounds) socket.emit('settings:set', { rounds: n });
+}
+
 function viewBlend(r, host, hostName) {
   const contributors = r.players.filter((p) => (p.spotify && (p.sources.liked || p.sources.playlists.length)) || p.pasted?.count || p.deezer?.picks?.length);
   const parts = contributors.map((p) => ({ id: p.id, name: p.name, n: p.estimate }));
@@ -520,7 +543,7 @@ function viewBlend(r, host, hostName) {
     <div class="blend-bar" aria-hidden="true">${parts.map((p) => `<span style="flex-grow:1;--c:${colorOf(p.id)};${phaseDelay(3000)}" title="${esc(p.name)}"></span>`).join('')}</div>
     <div class="blend-legend">${parts.map((p) => `<span><i style="background:${colorOf(p.id)}"></i>${esc(p.name)} <span class="muted">${p.id === 'charts' ? 'top 100' : `~${fmt(p.n)}`}</span></span>`).join('')}</div>
     <div class="settings">
-      <div class="setting"><span>Rounds</span>${seg('rounds', 'Rounds', ROUND_OPTIONS)}</div>
+      <div class="setting"><span>Rounds</span><span class="rounds-pick">${seg('rounds', 'Rounds', ROUND_OPTIONS)}${roundsBox(r, host)}</span></div>
       <div class="setting"><span>Time to answer</span>${seg('roundTime', 'Time to answer', TIME_OPTIONS, (o) => `${o}s`)}</div>
       <div class="setting"><span>Songs start</span>${seg('startAt', 'Where songs start', ['intro', 'middle', 'random'], (o) => ({ intro: 'From the start', middle: 'Mid-song', random: 'Random' })[o])}</div>
       <div class="setting"><span>A few songs in common first <span class="small muted">(max 20%)</span></span>${tog('preferShared', 'A few songs in common first')}</div>
@@ -891,6 +914,30 @@ function tick() {
 }
 (function loop() { tick(); requestAnimationFrame(loop); })();
 
+// ---------------------------------------------------------------- clock: the server's time
+// Everyone's sound starts at the same moment of the server's clock, so each browser needs to
+// know that clock precisely. A few round trips; the fastest one says it best (the answer came
+// back half-way through it). Without this, players far away would be late by their lag.
+
+const clock = { samples: [], synced: false };
+function pingClock() {
+  const t0 = Date.now();
+  socket.timeout(3000).emit('time:ping', (err, serverNow) => {
+    if (err || typeof serverNow !== 'number') return;
+    const t1 = Date.now();
+    clock.samples = [...clock.samples, { rtt: t1 - t0, offset: serverNow - (t0 + t1) / 2, at: t1 }]
+      .filter((x) => t1 - x.at < 120_000)
+      .slice(-12);
+    const best = clock.samples.reduce((a, b) => (b.rtt < a.rtt ? b : a));
+    S.offset = best.offset;
+    clock.synced = true;
+  });
+}
+function syncClock() {
+  for (let i = 0; i < 5; i++) setTimeout(pingClock, i * 200);
+}
+setInterval(pingClock, 15_000);
+
 // ---------------------------------------------------------------- audio: 30-second clips
 
 function makeAudio() {
@@ -901,10 +948,38 @@ function makeAudio() {
 }
 let audio = makeAudio();
 let preload = makeAudio();
-let playingKey = null;
+let playingKey = null; // round whose clip is playing
+let preparedKey = null; // round whose clip is loaded and positioned, waiting for its start time
+let clipTimer = null;
+let checkTimer = null;
 
 function load(el, url) {
   if (url && el.src !== url) { el.src = url; el.load(); }
+}
+
+/** When this round's sound starts, in server time: announced during the countdown. */
+const roundStart = (g) => (g.phase === 'countdown' ? g.deadline : g.startedAt);
+
+// Phones (iOS above all) only let an audio player make sound once it has been started by a tap,
+// and each player separately. Earworm swaps two players (one plays, the other loads the next
+// song), so both are unlocked on the first taps, silently.
+const SILENT = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+const unlocked = new WeakSet();
+function unlockAudio() {
+  for (const el of [audio, preload]) {
+    if (unlocked.has(el)) continue;
+    if (!el.paused) { unlocked.add(el); continue; }
+    const hadSrc = !!el.getAttribute('src');
+    if (!hadSrc) el.src = SILENT;
+    el.muted = true;
+    el.play()
+      .then(() => { if (el !== audio || playingKey === null) el.pause(); unlocked.add(el); })
+      .catch(() => {})
+      .finally(() => {
+        el.muted = false;
+        if (!hadSrc && el.getAttribute('src') === SILENT) { el.removeAttribute('src'); el.load(); }
+      });
+  }
 }
 
 // Real-time frequency data for the turntable ring. Only wired once the AudioContext is
@@ -925,8 +1000,20 @@ function ensureAudioGraph() {
       analyser.connect(actx.destination);
       turntable.setAnalyser(analyser);
       graphReady = true;
+      // Once wired, the clips only sound while this engine runs. It can stop on its own (a call
+      // or notification on a phone, headphones connecting, a sleeping tab): say so instead of
+      // playing in silence.
+      actx.onstatechange = () => { if (actx.state !== 'running' && playingKey !== null && !audio.paused) showSoundPrompt(); };
     }).catch(() => {});
   } catch { /* visualizer falls back to its animation */ }
+}
+const audioEngineOk = () => !graphReady || actx.state === 'running';
+
+function showSoundPrompt() {
+  $soundPrompt.hidden = false;
+}
+function hideSoundPrompt() {
+  $soundPrompt.hidden = true;
 }
 
 // ---- Spotify full-song playback (Premium) -------------------------------------------
@@ -934,11 +1021,13 @@ function ensureAudioGraph() {
 // position the server picked so everyone hears the same part. Phones (the SDK is
 // desktop-only), non-Premium accounts and guests fall back to the 30-second clip.
 
-const SP = { player: null, deviceId: null, ready: false, status: 'off', error: null, token: null, tokenExp: 0, activated: false };
+const SP = { player: null, deviceId: null, ready: false, status: 'off', error: null, token: null, tokenExp: 0, confirmed: false, lag: 500 };
 const IS_MOBILE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
   || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent)); // iPadOS
 let spKey = null; // round whose Spotify playback has started
+let spFailedKey = null; // round where Spotify stayed silent: the clip plays instead
 let spTimer = null;
+let spCheckTimer = null;
 
 async function spToken() {
   if (SP.token && Date.now() < SP.tokenExp - 60_000) return SP.token;
@@ -962,6 +1051,11 @@ function reportAudio() {
   if (S.room) socket.emit('audio:mode', { mode: SP.ready ? 'spotify' : 'clips' });
 }
 
+/** Browsers only let the Spotify player make sound after a click that came after it loaded. */
+function activateSpotify() {
+  if (SP.player && !SP.confirmed) SP.player.activateElement?.();
+}
+
 function initSpotifyPlayer() {
   const sp = S.me?.spotify;
   if (SP.player || SP.status !== 'off' || !sp?.streaming || sp.premium === false) return;
@@ -982,6 +1076,11 @@ function initSpotifyPlayer() {
     player.addListener('authentication_error', () => spSetStatus('error', 'Spotify refused the player login. Reconnect Spotify.'));
     player.addListener('account_error', () => spSetStatus('error', 'Full songs need Spotify Premium. You’ll hear 30-second clips.'));
     player.addListener('playback_error', ({ message }) => console.warn('Spotify playback error:', message));
+    // The browser blocked the sound (no click since the player loaded): play the clip and ask for a click.
+    player.addListener('autoplay_failed', () => {
+      if (spKey !== null) spFallback(spKey, 'the browser blocked Spotify’s sound');
+      showSoundPrompt();
+    });
     player.connect();
     SP.player = player;
   };
@@ -1013,37 +1112,125 @@ function spPause() {
   SP.player?.pause().catch(() => {});
 }
 
-function startSpotify(g, key) {
-  if (spKey === key) return;
-  spKey = key;
-  const late = g.phase === 'question' ? Math.max(0, now() - g.startedAt) : 0; // late joiners catch up
-  SP.player?.setVolume(volume).catch(() => {});
-  spPlay(g.spotifyUri, g.positionMs + late).catch((e) => {
-    console.warn(e);
-    spKey = null;
-    const cur = S.room?.game;
-    if (cur && String(cur.index) === key && cur.audio) playClip(cur, key); // fall back to the clip
+/** Spotify stayed silent for this round: the clip takes over, from the right point. */
+function spFallback(key, why) {
+  console.warn(`Spotify: ${why}`);
+  clearTimeout(spCheckTimer);
+  if (spKey === key) spPause();
+  spKey = null;
+  spFailedKey = key;
+  const cur = S.room?.game;
+  if (cur && String(cur.index) === key && cur.phase !== 'reveal') {
+    if (cur.audio) playClip(cur, key);
     else toast('Spotify couldn’t play this song.');
-  });
+  }
 }
 
-// ---- routing: which source plays this round -----------------------------------------
+/**
+ * Spotify takes a variable time to start a song (SP.lag, learned round after round), so the
+ * request goes out that much before the start time, already at the point the song will have
+ * reached by then. Then the real position is checked and corrected.
+ */
+function startSpotify(g, key) {
+  if (spKey === key || spFailedKey === key) return;
+  spKey = key;
+  const start = roundStart(g);
+  const sentAt = now();
+  SP.player?.setVolume(volume).catch(() => {});
+  spPlay(g.spotifyUri, g.positionMs + Math.max(0, sentAt + SP.lag - start))
+    .then(() => {
+      clearTimeout(spCheckTimer);
+      spCheckTimer = setTimeout(() => spCheck(g, key, start, sentAt, 0), Math.max(1200, start + 1200 - now()));
+    })
+    .catch((e) => spFallback(key, e.message));
+}
+
+/** Is the song really playing, and at the right point? Silent → the clip; off → seek. */
+async function spCheck(g, key, start, sentAt, round) {
+  if (spKey !== key || !SP.player) return;
+  const st = await SP.player.getCurrentState().catch(() => null);
+  if (spKey !== key) return;
+  if (!st || st.paused) {
+    if (round < 1) { spCheckTimer = setTimeout(() => spCheck(g, key, start, sentAt, round + 1), 900); return; }
+    spFallback(key, 'the song didn’t start');
+    showSoundPrompt();
+    return;
+  }
+  SP.confirmed = true;
+  hideSoundPrompt();
+  const want = g.positionMs + (now() - start);
+  const off = st.position - want; // > 0: ahead, < 0: behind
+  if (round === 0 && sentAt < start) SP.lag = Math.min(2000, Math.max(150, SP.lag * 0.5 + (SP.lag - off) * 0.5));
+  if (Math.abs(off) > 250 && round < 2) {
+    SP.player.seek(Math.max(0, Math.round(want + 120))).catch(() => {}); // +120: the seek itself takes a moment
+    spCheckTimer = setTimeout(() => spCheck(g, key, start, sentAt, round + 1), 1500);
+  }
+}
+
+// ---- clips: loaded and positioned during the countdown, started at the announced time ----
+
+/** During the countdown: load the clip, jump to the round's point now (not at the start), and set a timer. */
+function prepareClip(g, key) {
+  if (preparedKey === key || !g.audio) return;
+  preparedKey = key;
+  load(preload, g.audio);
+  const at = (g.clipOffsetMs || 0) / 1000;
+  const seek = () => { try { if (Math.abs(preload.currentTime - at) > 0.05) preload.currentTime = at; } catch { /* not seekable yet */ } };
+  if (preload.readyState >= 1) seek();
+  else preload.addEventListener('loadedmetadata', seek, { once: true });
+  clearTimeout(clipTimer);
+  clipTimer = setTimeout(() => {
+    const cur = S.room?.state === 'playing' ? S.room.game : null;
+    if (cur && String(cur.index) === key && cur.phase !== 'reveal') playClip(cur, key);
+  }, Math.max(0, g.deadline - now()));
+}
+
+/** Where the clip should be right now: the round's point plus the time since the start. */
+function clipTarget(g) {
+  return (g.clipOffsetMs || 0) / 1000 + Math.max(0, now() - roundStart(g)) / 1000;
+}
 
 function playClip(g, key) {
-  if (!g.audio) return;
+  if (!g.audio || playingKey === key) return;
+  clearTimeout(clipTimer);
   if (preload.src === g.audio) [audio, preload] = [preload, audio];
   else load(audio, g.audio);
   preload.pause();
   playingKey = key;
   audio.volume = volume;
-  // The round's random point in the clip (same for everyone), plus how late we are.
-  const late = g.phase === 'question' ? Math.max(0, (now() - g.startedAt) / 1000) : 0;
-  const at = (g.clipOffsetMs || 0) / 1000 + late;
-  const seek = () => { try { audio.currentTime = at < 28 ? at : 0; } catch { /* not seekable yet */ } };
+  const seek = () => {
+    const t = clipTarget(g);
+    try { if (t < 29 && Math.abs(audio.currentTime - t) > 0.05) audio.currentTime = t; } catch { /* not seekable yet */ }
+  };
   if (audio.readyState >= 1) seek();
   else audio.addEventListener('loadedmetadata', seek, { once: true });
-  audio.play().then(() => { $soundPrompt.hidden = true; }).catch(() => { $soundPrompt.hidden = false; });
+  audio.play().then(() => { if (audioEngineOk()) hideSoundPrompt(); }).catch(() => showSoundPrompt());
+  clearTimeout(checkTimer);
+  checkTimer = setTimeout(() => checkClip(key), 2000);
 }
+
+/** Two seconds in: is the clip really audible? If the audio engine stalled, wake it or ask for a tap. */
+function checkClip(key) {
+  if (playingKey !== key) return;
+  if (graphReady && actx.state !== 'running') {
+    actx.resume().catch(() => {}).finally(() => { if (actx.state !== 'running') showSoundPrompt(); });
+  }
+  if (audio.paused) showSoundPrompt();
+}
+
+// Keep each clip in step with everyone else's: if it drifted (slow loading, a busy computer),
+// jump to where it should be.
+setInterval(() => {
+  const g = S.room?.state === 'playing' ? S.room.game : null;
+  if (!g || g.phase === 'reveal' || playingKey !== String(g.index)) return;
+  if (audio.paused || audio.seeking || audio.readyState < 3 || now() < roundStart(g)) return;
+  const want = clipTarget(g);
+  if (want < (audio.duration || 30) - 1 && Math.abs(audio.currentTime - want) > 0.15) {
+    try { audio.currentTime = want; } catch { /* not seekable */ }
+  }
+}, 500);
+
+// ---- routing: which source plays this round -----------------------------------------
 
 function syncAudio() {
   const r = S.room;
@@ -1051,28 +1238,30 @@ function syncAudio() {
   if (!g) {
     audio.pause();
     if (spKey !== null) spPause();
-    clearTimeout(spTimer);
+    for (const t of [spTimer, spCheckTimer, clipTimer, checkTimer]) clearTimeout(t);
     playingKey = null;
+    preparedKey = null;
     spKey = null;
-    $soundPrompt.hidden = true;
+    hideSoundPrompt();
     return;
   }
   const key = `${g.index}`;
   // While Spotify has paused the app, full songs can't be started: play the clip.
-  const viaSpotify = SP.ready && !!g.spotifyUri && !(r.spotifyPausedUntil > now());
+  const viaSpotify = SP.ready && !!g.spotifyUri && !(r.spotifyPausedUntil > now()) && spFailedKey !== key;
   if (g.phase === 'countdown') {
     if (playingKey !== null && playingKey !== key) { audio.pause(); playingKey = null; }
-    if (spKey !== null && spKey !== key) { spPause(); spKey = null; }
-    if (viaSpotify && spKey !== key) {
-      // Spotify needs a moment to start: fire it just before the question opens.
+    if (spKey !== null && spKey !== key) { spPause(); spKey = null; clearTimeout(spCheckTimer); }
+    if (viaSpotify) {
+      // Spotify needs a moment to start: send it that much before the start time.
       clearTimeout(spTimer);
-      spTimer = setTimeout(() => startSpotify(g, key), Math.max(0, g.deadline - now() - 500));
-    } else if (!viaSpotify) {
-      load(preload, g.audio);
+      spTimer = setTimeout(() => startSpotify(g, key), Math.max(0, g.deadline - now() - SP.lag));
+      if (g.audio) load(preload, g.audio); // the clip is ready in case Spotify stays silent
+    } else {
+      prepareClip(g, key);
     }
   } else if (g.phase === 'question') {
     if (viaSpotify) startSpotify(g, key);
-    else if (playingKey !== key) playClip(g, key);
+    else playClip(g, key);
   } else if (g.phase === 'reveal') {
     if (g.nextAudio) load(preload, g.nextAudio);
   }
@@ -1080,7 +1269,17 @@ function syncAudio() {
 
 $soundPrompt.addEventListener('click', () => {
   ensureAudioGraph();
-  audio.play().then(() => { $soundPrompt.hidden = true; }).catch(() => toast('Your browser is still blocking audio.'));
+  activateSpotify();
+  unlockAudio();
+  const g = S.room?.state === 'playing' ? S.room.game : null;
+  if (playingKey !== null) {
+    if (g && String(g.index) === playingKey) {
+      try { audio.currentTime = clipTarget(g); } catch { /* not seekable */ }
+    }
+    audio.play().then(() => hideSoundPrompt()).catch(() => toast('Your browser is still blocking audio.'));
+  } else {
+    hideSoundPrompt();
+  }
 });
 
 // ---------------------------------------------------------------- actions
@@ -1219,17 +1418,18 @@ const actions = {
     const t = S.room?.state === 'final' ? S.room.final?.tracks?.[index] : g?.reveal?.track;
     if (!t) return;
     const key = savedKey(t);
-    if (S.saved.has(key) || S.saving.has(key)) return;
+    if (S.saving.has(key)) return;
+    const like = !isSaved(t); // click again to take it back out
     S.saving.add(key);
     render();
-    socket.emit('track:like', { index }, (res) => {
+    socket.emit('track:like', { index, like }, (res) => {
       S.saving.delete(key);
       if (res?.ok) {
-        S.saved.add(key);
-        toast(`♥ “${t.title}” is in your Liked Songs`);
-        announce(`${t.title} saved to your Liked Songs.`);
+        S.saved.set(key, like);
+        toast(like ? `♥ “${t.title}” is in your Liked Songs` : `“${t.title}” removed from your Liked Songs`);
+        announce(like ? `${t.title} saved to your Liked Songs.` : `${t.title} removed from your Liked Songs.`);
       } else {
-        toast(res?.error || 'Couldn’t save it.', 6000);
+        toast(res?.error || (like ? 'Couldn’t save it.' : 'Couldn’t remove it.'), 6000);
       }
       render();
     });
@@ -1268,8 +1468,7 @@ const actions = {
     socket.emit('settings:set', { [key]: value });
   },
   start() {
-    audio.play().catch(() => {}); // unlock audio on this click so the first clip can autoplay
-    audio.pause();
+    unlockAudio(); // on this click, so the first clip can play on its own
     socket.emit('game:start');
   },
   answer(e, el) {
@@ -1283,12 +1482,10 @@ const actions = {
 };
 
 document.addEventListener('click', (e) => {
+  // Any click counts as permission to play sound: the audio engine, both clip players, Spotify.
   ensureAudioGraph();
-  // Browsers only let the Spotify player make sound after a click on the page.
-  if (SP.player && !SP.activated) {
-    SP.activated = true;
-    SP.player.activateElement?.();
-  }
+  unlockAudio();
+  activateSpotify();
   const el = e.target.closest('[data-action]');
   if (!el || el.disabled) return;
   // Mouse/touch answers are handled on release (see below); a click only answers when it comes
@@ -1378,6 +1575,11 @@ document.addEventListener('input', (e) => {
       pasteTimer = setTimeout(() => submitDeezer(S.deezerDraft), 400);
     }
   }
+  if (e.target.id === 'set-rounds-custom') {
+    S.roundsDraft = e.target.value;
+    clearTimeout(roundsTimer);
+    roundsTimer = setTimeout(() => submitRounds(S.roundsDraft), 700);
+  }
   if (e.target.id === 'volume') {
     volume = Number(e.target.value);
     audio.volume = volume;
@@ -1388,7 +1590,14 @@ document.addEventListener('input', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
+  // A key press also counts as permission to play sound.
   ensureAudioGraph();
+  unlockAudio();
+  activateSpotify();
+  if (e.key === 'Enter' && e.target.id === 'set-rounds-custom') {
+    submitRounds(e.target.value);
+    return;
+  }
   if (e.key === 'Enter' && e.target.id === 'deezer-link') {
     clearTimeout(pasteTimer);
     submitDeezer(e.target.value);
@@ -1412,7 +1621,8 @@ document.addEventListener('keydown', (e) => {
 // ---------------------------------------------------------------- socket
 
 socket.on('room:state', (st) => {
-  S.offset = st.serverNow - Date.now();
+  // Rough clock until the round trips have measured it properly (see syncClock).
+  if (!clock.synced) S.offset = st.serverNow - Date.now();
   const prev = S.room;
   S.room = st;
   announceChanges(prev, st);
@@ -1421,7 +1631,11 @@ socket.on('room:state', (st) => {
   onTransition(prev, st);
 });
 
+// The server measures our network delay (to be fair with answer times): answer at once.
+socket.on('net:ping', (ack) => { if (typeof ack === 'function') ack(); });
+
 socket.on('connect', () => {
+  syncClock();
   // After a dropped connection, rejoin the same room (the server keeps our seat and score).
   if (S.room) joinRoom(S.room.code, S.me.name);
 });
@@ -1441,12 +1655,50 @@ socket.on('connect_error', () => toast('Connection lost, retrying…'));
 
 // ---------------------------------------------------------------- boot
 
+/**
+ * Remembered Spotify login. Coming back from the relay's remember page (#ew_remember=<key>):
+ * log in with the key. Otherwise, if this host remembers people and we're not logged in, ask that
+ * page once per tab (a half-second trip). Returns true when the page is leaving for it.
+ */
+async function resumeRememberedLogin() {
+  const hash = new URLSearchParams(location.hash.slice(1));
+  if (hash.has('ew_remember')) {
+    const key = hash.get('ew_remember');
+    history.replaceState(null, '', location.pathname + location.search);
+    if (key && key !== 'none' && !S.me?.spotify) {
+      const res = await fetch('/api/remember', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }) })
+        .then((r) => r.json())
+        .catch(() => ({}));
+      if (res.ok) await refreshMe();
+    }
+    return false;
+  }
+  const rem = S.me?.remember;
+  if (!rem || S.me.spotify || rem.origin !== location.origin) return false;
+  try {
+    if (sessionStorage.getItem('ew-remember-asked')) return false;
+    sessionStorage.setItem('ew-remember-asked', '1');
+  } catch {
+    return false; // no storage: don't risk going round in circles
+  }
+  // Only go if that page answers (no internet, GitHub down: just play without the detour).
+  const reachable = await fetch(rem.page, { mode: 'no-cors', cache: 'no-store', signal: AbortSignal.timeout(2500) }).then(() => true, () => false);
+  if (!reachable) return false;
+  const url = new URL(rem.page);
+  url.search = new URLSearchParams({ host: rem.host, origin: rem.origin, sig: rem.sig, return: location.href }).toString();
+  location.replace(url.href);
+  return true;
+}
+
 (async function init() {
   await refreshMe();
   S.me ||= { name: '', spotify: null, spotifyConfigured: false };
+  if (await resumeRememberedLogin()) return;
 
   const qs = new URLSearchParams(location.search);
   if (qs.get('spotify_error')) toast(qs.get('spotify_error'), 6000);
+  // ?debug: a handle for checking sound timing from the browser console.
+  if (qs.has('debug')) window.earwormDebug = { S, clock, socket, SP, now, roundStart, clipTarget, get audio() { return audio; }, get playingKey() { return playingKey; }, get actx() { return actx; } };
   if (location.search) history.replaceState(null, '', location.pathname);
 
   socket.connect();

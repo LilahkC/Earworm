@@ -59,6 +59,15 @@ The friends link changes on every launch, but Spotify only sends people back to 
 
 How it works and what it allows: the game's address travels in the login's `state`. The relay page only forwards to Earworm-style addresses (`*.trycloudflare.com`, `*.onrender.com`, `127.0.0.1`), and the game finishes the login with a secret only it holds (PKCE). Because the relay page is public, someone could build their own tunnel and trick a player on your list into logging in through it. To turn the relay off, empty `spotifyRelay`; each address then has to be registered itself.
 
+### Log in once
+
+Players log in to Spotify once; after that, opening the host's link logs them in by itself, even though the link is new at every launch.
+
+- The relay's address never changes, so it keeps one random secret per browser. At login it gives the host a key derived from it (`HMAC(secret, host id)`), and the host keeps that player's Spotify login under a hash of the key, in its data folder (`.data/remembered.json`, or `%LOCALAPPDATA%\Earworm\.data` for the exe).
+- Next time, the game page takes a quick detour through `docs/remember/`, which returns the same key, and the host logs the player in. The detour only happens once someone has been remembered on that host, and only when the page is reachable.
+- The host id is the host's public key, and the host signs every game address it sends to the relay. The relay only hands a key to an address the host signed, so another game can't collect keys meant for this host.
+- "Log out" forgets the player on that host. Logins unused for 90 days are forgotten. Whoever runs the host keeps its players' Spotify logins on their computer: only remember people who trust the host.
+
 ## Who hears what
 
 | Player | Hears |
@@ -81,10 +90,11 @@ npm start         # server only, http://127.0.0.1:3000
 | `lib/room.js` | Room state machine, reading everyone's music, rounds, scoring, removing players |
 | `lib/blend.js` | Equal share of rounds per player, random and mixed |
 | `lib/spotify.js` | Spotify login (PKCE), playlists / liked songs sampling, pasted-song look-up |
+| `lib/remember.js` | Remembered logins: the host's key pair and the players it remembers |
 | `lib/deezer.js` | 30-second clips, Deezer profiles/playlists, artist songs, public song-link look-up |
 | `lib/names.js` | Japanese artist names in English (MusicBrainz, kana romanization) |
 | `public/` | The game page (vanilla JS), visual effects, Spotify web player |
-| `docs/` | GitHub Pages: the fixed Spotify login relay (`docs/callback/`) |
+| `docs/` | GitHub Pages: the fixed Spotify login relay (`docs/callback/`) and the "log in once" page (`docs/remember/`) |
 | `scripts/launch.js` | One-click host: dependencies, tunnel, server, browser (also the exe's entry point) |
 | `scripts/build-exe.js` | Builds `dist/Earworm.exe` (Node single executable with the game embedded) |
 | `lib/paths.js` | Where game files and settings live (project folder, or `%LOCALAPPDATA%\Earworm` for the exe) |

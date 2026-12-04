@@ -7,15 +7,21 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
 import { io as connect } from 'socket.io-client';
 import { blend, pickBalanced } from '../lib/blend.js';
 import { normalizeSpotifyTrack, trackKey, cleanTitle, extractTrackIds, shuffle } from '../lib/util.js';
-import { SpotifyClient, spotifyPause } from '../lib/spotify.js';
+import { SpotifyClient, spotifyPause, tokenHooks } from '../lib/spotify.js';
+import { createRememberStore } from '../lib/remember.js';
 import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly } from '../lib/deezer.js';
 import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS } from '../lib/room.js';
 import { isJapanese, romanizeKana, toEnglish, romanizeTitle } from '../lib/names.js';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+// Test servers keep remembered logins in a throwaway file, never in the project's .data folder.
+const tmpFile = (name) => path.join(os.tmpdir(), `earworm-test-${process.pid}-${name}.json`);
+process.env.EARWORM_REMEMBER_FILE = tmpFile('remember');
 let failures = 0;
 async function test(name, fn) {
   const t0 = Date.now();
@@ -197,13 +203,13 @@ function pagedSpotify(total) {
 await test('big Spotify lists: 4 blocks spread over the whole list, never always the newest songs', async () => {
   const parts = [0, 0, 0, 0];
   let firstPage = 0;
-  for (let run = 0; run < 40; run++) {
+  for (let run = 0; run < 200; run++) {
     const client = pagedSpotify(2000);
     const out = await client.playlistTracks('p', 2000);
     assert.equal(client.asked.length, 4, 'four requests only');
     assert.equal(out.length, 200);
     const offs = [...client.asked].sort((a, b) => a - b);
-    offs.forEach((o, i) => { assert.ok(o >= i * 487 && o < (i + 1) * 488, `block ${i} in its quarter (${o})`); parts[i]++; });
+    offs.forEach((o, i) => { assert.ok(o >= i * 500 && o + 50 <= (i + 1) * 500, `block ${i} inside its quarter (${o})`); parts[i]++; });
     if (offs[0] === 0) firstPage++;
   }
   assert.ok(firstPage < 5, 'the newest songs are not in every game');
@@ -476,7 +482,7 @@ await test('big Deezer lists: blocks spread over the whole list, not always the 
       assert.equal(out.length, 200);
       assert.equal(asked.length, 5, 'one request for the size, then 4 blocks');
       const blocks = asked.slice(1).sort((a, b) => a - b);
-      blocks.forEach((o, i) => assert.ok(o >= i * 1237 && o < (i + 1) * 1238, `block ${i} in its quarter (${o})`));
+      blocks.forEach((o, i) => assert.ok(o >= i * 1250 && o + 50 <= (i + 1) * 1250, `block ${i} inside its quarter (${o})`));
       if (out.some((t) => t.deezerId <= 50) && blocks[0] > 50) fromTop++;
     }
     assert.equal(fromTop, 0, 'the first page read for the size is not kept');
@@ -809,6 +815,25 @@ await test('everyone sees who clicked first, in order, but not what they picked'
   room.destroy();
 });
 
+await test('a far-away player’s lag is taken off their answer time (up to 0.4 s)', async () => {
+  const { room } = threePlayerRoom(false);
+  await room.start('me');
+  await sleep(COUNTDOWN_MS + 100);
+  const choices = room.game.rounds[0].choices;
+  const right = choices.find((c) => c.correct).id;
+  room.answer('me', right, 0); // close by, arrives first
+  await sleep(150);
+  room.answer('a', right, 300); // clicked earlier, but its answer travelled 300 ms
+  const ans = room.game.answers;
+  assert.ok(ans.get('a').ms < ans.get('me').ms, `a: ${ans.get('a').ms} ms, me: ${ans.get('me').ms} ms`);
+  assert.ok(ans.get('a').points > ans.get('me').points, 'faster click, more points');
+  const rank = Object.fromEntries(room.view('b').players.map((p) => [p.id, p.answerRank]));
+  assert.deepEqual([rank.a, rank.me], [1, 2], 'ranked by click, not by arrival');
+  room.answer('b', right, 60_000); // a silly measure: only 0.4 s is taken off
+  assert.ok(ans.get('b').ms >= ans.get('me').ms + 150 - 400 - 30, 'capped at 0.4 s');
+  room.destroy();
+});
+
 console.log('♥ save, and who has each song');
 
 await test('♥ save uses Spotify’s 2026 library endpoint, the old one only if that’s missing', async () => {
@@ -891,6 +916,57 @@ await test('♥ save: only revealed songs, only Spotify players, Deezer songs lo
   const id = room.game.rounds[0].track.spotifyId;
   assert.equal(saved.at(-1), id);
   assert.match(id, /^[A-Za-z0-9]{22}$/);
+  room.destroy();
+});
+
+await test('♥ click again: the song comes back out of Liked Songs, and the game keeps up', async () => {
+  const client = new SpotifyClient({ accessToken: 'x', expiresAt: Date.now() + 1e6 }, 'id');
+  let calls = [];
+  client.request = async (method, url) => (calls.push(`${method} ${url}`), {});
+  await client.unsaveTrack('4cOdK2wGLETKBW3PvgPWqT');
+  assert.deepEqual(calls, ['DELETE /me/library?uris=spotify%3Atrack%3A4cOdK2wGLETKBW3PvgPWqT']);
+  calls = [];
+  client.request = async (method, url) => {
+    calls.push(`${method} ${url}`);
+    if (url.startsWith('/me/library')) throw Object.assign(new Error('gone'), { status: 410 });
+    return {};
+  };
+  await client.unsaveTrack('4cOdK2wGLETKBW3PvgPWqT');
+  assert.deepEqual(calls.at(-1), 'DELETE /me/tracks?ids=4cOdK2wGLETKBW3PvgPWqT', 'older apps: falls back');
+
+  const songs = lib('s', 5).map((t, i) => ({ ...t, spotifyId: String(i).repeat(22) }));
+  const library = new Set([songs[0].spotifyId, songs[1].spotifyId, songs[2].spotifyId, songs[3].spotifyId, songs[4].spotifyId].slice(0, 1));
+  const fake = {
+    liked: async () => [],
+    playlistTracks: async () => songs,
+    likedAmong: async (ids) => new Set(ids.filter((x) => library.has(x))),
+    saveTrack: async (x) => library.add(x),
+    unsaveTrack: async (x) => library.delete(x),
+  };
+  const room = new Room('LIK3', { emit: () => {}, spotifyFor: () => fake, deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n, romanizeTitle: async (t) => t });
+  room.join({ id: 'me', name: 'Me', spotify: true }, 'me');
+  room.setAudio('me', 'spotify');
+  room.setSources('me', { liked: false, playlists: [{ id: 'p', name: 'Mix', total: 5 }] });
+  room.setSettings('me', { rounds: 5 });
+  await room.start('me');
+  room.state = 'final';
+  const tracks = () => room.view('me').final.tracks;
+  const already = tracks().findIndex((t) => t.inMyLiked);
+  assert.ok(already >= 0, 'a song already in Liked Songs shows as saved');
+  const other = tracks().findIndex((t) => !t.inMyLiked);
+  const id = room.game.rounds[other].track.spotifyId;
+
+  assert.equal((await room.likeTrack('me', other, true)).liked, true);
+  assert.ok(library.has(id) && tracks()[other].inMyLiked, 'saved, and shown as saved');
+  assert.ok(tracks()[other].holders.find((h) => h.id === 'me').where.includes('Liked Songs'), '“Also in” follows');
+
+  const res = await room.likeTrack('me', other, false);
+  assert.deepEqual([res.ok, res.liked], [true, false]);
+  assert.ok(!library.has(id) && !tracks()[other].inMyLiked, 'removed, and shown as not saved');
+  assert.ok(!tracks()[other].holders.find((h) => h.id === 'me')?.where.includes('Liked Songs'));
+
+  assert.equal((await room.likeTrack('me', already, false)).ok, true, 'songs liked before the game can be removed too');
+  assert.ok(!library.has(room.game.rounds[already].track.spotifyId));
   room.destroy();
 });
 
@@ -1037,6 +1113,73 @@ await test('“Avoid songs already played” is an option: on by default, off le
   room.destroy();
 });
 
+await test('rounds: any number from 1 to 50, typed by the host', async () => {
+  const room = new Room('RN50', { emit: () => {}, spotifyFor: () => null });
+  room.join({ id: 'h', name: 'H', spotify: false }, 'h');
+  room.join({ id: 'g', name: 'G', spotify: false }, 'g');
+  for (const n of [37, 1, 50, 15]) {
+    room.setSettings('h', { rounds: n });
+    assert.equal(room.settings.rounds, n);
+  }
+  for (const bad of [0, 51, 12.5, '30', -3, null]) room.setSettings('h', { rounds: bad });
+  assert.equal(room.settings.rounds, 15, 'out of range or not a whole number: ignored');
+  room.setSettings('g', { rounds: 42 });
+  assert.equal(room.settings.rounds, 15, 'only the host');
+  room.destroy();
+});
+
+await test('a 50-round game: 3 players, 17-17-16, one song per artist, every Liked Songs check done', async () => {
+  const many = (owner) => lib(owner, 300).map((t, i) => ({ ...t, spotifyId: `${owner}${String(i).padStart(21 - owner.length, '0')}x` }));
+  const libs = { a: many('a'), b: many('b'), c: many('c') };
+  const checked = [];
+  const client = (pid) => ({
+    liked: async () => libs[pid],
+    playlistTracks: async () => [],
+    likedAmong: async (ids) => (checked.push(ids.length), new Set()),
+  });
+  const room = new Room('RN51', { emit: () => {}, spotifyFor: client, deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n, romanizeTitle: async (t) => t });
+  for (const id of ['a', 'b', 'c']) {
+    room.join({ id, name: id.toUpperCase(), spotify: true }, id);
+    room.setAudio(id, 'spotify');
+    room.setSources(id, { liked: true, likedTotal: 300, playlists: [] });
+  }
+  room.setSettings('a', { rounds: 50 });
+  await room.start('a');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.equal(room.game.rounds.length, 50);
+  const per = countBy(room.game.rounds.map((r) => r.track), (t) => t.drawnFor);
+  assert.deepEqual(Object.values(per).sort(), [16, 17, 17]);
+  assert.equal(new Set(room.game.rounds.map((r) => r.track.key)).size, 50, 'no song twice');
+  assert.deepEqual(checked, [50, 50, 50], 'each player’s check covers all 50 songs');
+  room.destroy();
+
+  const sc = new SpotifyClient({ accessToken: 'x', expiresAt: Date.now() + 1e6 }, 'id');
+  const asked = [];
+  sc.get = async (url) => {
+    const n = decodeURIComponent(url).split('spotify:track:').length - 1;
+    asked.push(n);
+    return Array.from({ length: n }, (_, i) => i === 0);
+  };
+  const ids = Array.from({ length: 90 }, (_, i) => `q${String(i).padStart(21, '0')}`);
+  const liked = await sc.likedAmong(ids);
+  assert.deepEqual(asked, [40, 40, 10], 'Spotify takes 40 per request');
+  assert.deepEqual([...liked], [ids[0], ids[40], ids[80]]);
+});
+
+await test('50 rounds from one player’s pasted songs alone', async () => {
+  const ids = Array.from({ length: 600 }, (_, i) => `r${String(i).padStart(21, '0')}`);
+  const publicLookup = async (list) => list.map((id) => ({ ...T(`Song ${id}`, `Artist ${id}`), spotifyId: id, deezerId: 1, preview: 'https://clip' }));
+  const room = new Room('RN52', { emit: () => {}, spotifyFor: () => null, publicLookup, deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n, romanizeTitle: async (t) => t });
+  room.join({ id: 'h', name: 'H', spotify: false }, 'h');
+  room.addPasted('h', ids.map((id) => `https://open.spotify.com/track/${id}`).join('\n'));
+  await sleep(50);
+  room.setSettings('h', { rounds: 50 });
+  await room.start('h');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.equal(room.game.rounds.length, 50, room.game.warnings.join(' '));
+  room.destroy();
+});
+
 await test('a player without Spotify cannot claim full-song playback', () => {
   const room = new Room('AUD2', { emit: () => {}, spotifyFor: () => null });
   room.join({ id: 'g', name: 'Guest', spotify: false }, 'g');
@@ -1090,6 +1233,41 @@ await test('pages and api respond', async () => {
   assert.equal((await fetch(`http://127.0.0.1:${PORT}/fx.js`)).status, 200);
 });
 
+await test('the server measures each player’s lag itself and credits it on answers', async () => {
+  const far = await client();
+  const near = await client();
+  far.sock.on('net:ping', (ack) => setTimeout(ack, 300)); // 300 ms round trips
+  near.sock.on('net:ping', (ack) => ack());
+  const created = await emit(far, 'room:create', { name: 'Far' });
+  await emit(near, 'room:join', { code: created.code, name: 'Near' });
+  await until(far, (st) => st.players.length === 2);
+  far.sock.emit('settings:set', { rounds: 1, roundTime: 10 });
+  await until(far, (st) => st.settings.rounds === 1);
+  await sleep(1800); // the server's first round trips
+  far.sock.emit('game:start');
+  const q = await until(far, (st) => st.game?.phase === 'question', 45000);
+  await sleep(400); // a human-speed answer (times can't go below 0)
+  far.sock.emit('answer', { choiceId: q.game.choices[0].id });
+  near.sock.emit('answer', { choiceId: q.game.choices[1].id });
+  const rv = await until(far, (st) => st.game?.phase === 'reveal');
+  const fp = rv.players.find((p) => p.name === 'Far');
+  const np = rv.players.find((p) => p.name === 'Near');
+  assert.equal(fp.answerRank, 1, 'same click moment: the far one isn’t behind');
+  const gap = np.answerMs - fp.answerMs;
+  assert.ok(gap > 100 && gap < 220, `about 150 ms taken off (${gap})`);
+  far.sock.disconnect();
+  near.sock.disconnect();
+});
+
+await test('clock sync: the server answers time pings with its clock', async () => {
+  const c = await client();
+  const t0 = Date.now();
+  const serverNow = await new Promise((resolve) => c.sock.emit('time:ping', resolve));
+  assert.equal(typeof serverNow, 'number');
+  assert.ok(serverNow >= t0 - 5 && serverNow <= Date.now() + 5);
+  c.sock.disconnect();
+});
+
 await test('create, join, play 5 rounds, scores add up', async () => {
   const host = await client();
   const guest = await client();
@@ -1108,7 +1286,9 @@ await test('create, join, play 5 rounds, scores add up', async () => {
 
   let hostCorrect = 0;
   for (let i = 0; i < 5; i++) {
+    const cd = await until(host, (s) => s.game?.phase === 'countdown' && s.game.index === i, 45000);
     const q = await until(host, (s) => s.game?.phase === 'question' && s.game.index === i, 45000);
+    assert.equal(q.game.startedAt, cd.game.deadline, 'the round starts exactly when the countdown said');
     assert.ok(q.game.audio?.startsWith('https://'));
     assert.equal(q.game.choices.length, 4);
     host.sock.emit('answer', { choiceId: q.game.choices[0].id });
@@ -1345,7 +1525,161 @@ await test('full chain: Spotify → relay page → back to the game, which accep
   assert.match(error, /Spotify login failed/, 'the fake code reached the real token exchange');
 });
 
+console.log('remembered logins');
+
+// A fake browser for the relay pages: real WebCrypto, one localStorage per "browser".
+const relayPage = (name) => fs.readFileSync(path.join(root, 'docs', name, 'index.html'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+const newBrowser = () => {
+  const store = new Map();
+  return { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) };
+};
+async function runPage(name, search, storage) {
+  const out = { replaced: null, message: null };
+  vm.runInNewContext(relayPage(name), {
+    URLSearchParams, URL, atob, btoa, TextEncoder, Uint8Array, crypto: globalThis.crypto, localStorage: storage,
+    location: { search, replace: (u) => (out.replaced = u) },
+    document: { getElementById: () => ({ set innerHTML(v) { out.message = v; } }) },
+  });
+  for (let i = 0; i < 50 && !out.replaced && !out.message; i++) await sleep(10);
+  return out;
+}
+
+await test('the host signs its game addresses; its id checks out with browser crypto', async () => {
+  const file = tmpFile('store1');
+  const store = createRememberStore(file);
+  const sig = store.signOrigin('https://a-b-c.trycloudflare.com');
+  const key = await crypto.webcrypto.subtle.importKey('spki', Buffer.from(store.hostId, 'base64url'), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const check = (origin) => crypto.webcrypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, Buffer.from(sig, 'base64url'), new TextEncoder().encode(`earworm-origin:${origin}`));
+  assert.equal(await check('https://a-b-c.trycloudflare.com'), true);
+  assert.equal(await check('https://evil.trycloudflare.com'), false);
+
+  const k = 'k'.repeat(43);
+  const id = store.remember(k, { accessToken: 'A', refreshToken: 'R', scope: 's', expiresAt: 1 }, { id: 'me', name: 'Me' });
+  assert.equal(store.find(k).auth.refreshToken, 'R');
+  assert.equal(store.find('x'.repeat(43)), null);
+  assert.equal(store.remember('short', {}, {}), null, 'bad keys are refused');
+  store.update(id, { accessToken: 'A2', refreshToken: 'R2', expiresAt: 2 });
+  store.flush();
+  const again = createRememberStore(file); // a restart
+  assert.equal(again.hostId, store.hostId, 'same host id after a restart');
+  assert.equal(again.find(k).auth.refreshToken, 'R2', 'refreshed tokens were kept');
+  again.forget(id);
+  again.flush();
+  assert.equal(createRememberStore(file).find(k), null);
+  assert.ok(!fs.readFileSync(file, 'utf8').includes(k), 'only a hash of the key is stored');
+  fs.rmSync(file, { force: true });
+});
+
+await test('refreshed Spotify tokens are reported (so remembered logins stay valid)', async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ access_token: 'new', refresh_token: 'rotated', expires_in: 3600 }), { status: 200 });
+  let seen = null;
+  tokenHooks.onRefresh = (auth) => (seen = { ...auth });
+  try {
+    const auth = { accessToken: 'old', refreshToken: 'r1', expiresAt: 0 };
+    assert.equal(await new SpotifyClient(auth, 'id').token(), 'new');
+    assert.equal(seen.refreshToken, 'rotated');
+  } finally {
+    globalThis.fetch = realFetch;
+    tokenHooks.onRefresh = null;
+  }
+});
+
+await test('relay pages: same key at login and on return, only for addresses the host signed', async () => {
+  const store = createRememberStore(tmpFile('store2'));
+  const origin = 'https://red-blue-green.trycloudflare.com';
+  const state = ['abc', Buffer.from(origin).toString('base64url'), store.hostId, store.signOrigin(origin)].join('~');
+  const browser = newBrowser();
+
+  const login = await runPage('callback', `?code=C0DE&state=${state}`, browser);
+  assert.ok(login.replaced.startsWith(`${origin}/callback?code=C0DE&state=`), login.replaced);
+  const key = new URL(login.replaced).searchParams.get('ew_key');
+  assert.match(key, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(new URL((await runPage('callback', `?code=C1&state=${state}`, browser)).replaced).searchParams.get('ew_key'), key, 'same browser, same host: same key');
+  const other = new URL((await runPage('callback', `?code=C2&state=${state}`, newBrowser())).replaced).searchParams.get('ew_key');
+  assert.notEqual(other, key, 'another browser has its own key');
+
+  const evil = 'https://evil-page-here.trycloudflare.com';
+  const forged = ['abc', Buffer.from(evil).toString('base64url'), store.hostId, store.signOrigin(origin)].join('~');
+  const stolen = await runPage('callback', `?code=C3&state=${forged}`, browser);
+  assert.ok(stolen.replaced.startsWith(`${evil}/callback`) && !stolen.replaced.includes('ew_key'), 'an address the host didn’t sign gets no key');
+  assert.ok(!(await runPage('callback', `?error=access_denied&state=${state}`, newBrowser())).replaced.includes('ew_key'), 'no key on a cancelled login');
+
+  const newOrigin = 'https://next-launch-link.trycloudflare.com'; // the host's next launch
+  const ask = (b, o, sigFor = o, ret = `${o}/r/ABCD`) =>
+    runPage('remember', `?${new URLSearchParams({ host: store.hostId, origin: o, sig: store.signOrigin(sigFor), return: ret })}`, b);
+  const back = await ask(browser, newOrigin);
+  assert.equal(back.replaced, `${newOrigin}/r/ABCD#ew_remember=${key}`, 'next launch: the same key comes back');
+  assert.equal((await ask(newBrowser(), newOrigin)).replaced, `${newOrigin}/r/ABCD#ew_remember=none`, 'a browser that never logged in');
+  assert.equal((await ask(browser, evil, newOrigin)).replaced, `${evil}/r/ABCD#ew_remember=none`, 'unsigned address: no key');
+  const offsite = await ask(browser, newOrigin, newOrigin, 'https://elsewhere.example/r/ABCD');
+  assert.equal(offsite.replaced, null, 'never sends anyone to another site');
+  assert.match(offsite.message, /isn’t from an/);
+  const notEarworm = await ask(browser, 'https://evil.example', 'https://evil.example', 'https://evil.example/');
+  assert.equal(notEarworm.replaced, null);
+  fs.rmSync(tmpFile('store2'), { force: true });
+});
+
+await test('a remembered player opens the link and is logged in; “Log out” forgets them', async () => {
+  const file = tmpFile('store3');
+  const seed = createRememberStore(file);
+  const key = 'Z'.repeat(43);
+  seed.remember(key, { accessToken: 'still-valid', refreshToken: 'r', scope: 'streaming user-read-private', expiresAt: Date.now() + 3_600_000 }, { id: 'ana', name: 'Ana', image: null, product: 'premium' });
+  seed.flush();
+  const PORT4 = 3096;
+  const server4 = spawn(process.execPath, ['server.js'], {
+    cwd: root,
+    env: { ...process.env, PORT: String(PORT4), BASE_URL: PUBLIC, SPOTIFY_CLIENT_ID: '0123456789abcdef0123456789abcdef', SPOTIFY_RELAY: RELAY, EARWORM_REMEMBER_FILE: file, EARWORM_FAST_TIMERS: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let log4 = '';
+  server4.stdout.on('data', (d) => (log4 += d));
+  try {
+    for (let i = 0; i < 50 && !log4.includes('running'); i++) await sleep(100);
+    const asFriend = { host: new URL(PUBLIC).host, 'cf-connecting-ip': '203.0.113.9' };
+    const call = async (pathname, { cookie, body } = {}) => {
+      const res = await fetch(`http://127.0.0.1:${PORT4}${pathname}`, {
+        method: body ? 'POST' : 'GET',
+        headers: { ...asFriend, ...(cookie && { cookie }), ...(body && { 'content-type': 'application/json' }) },
+        body: body && JSON.stringify(body),
+      });
+      return { cookie: cookie || res.headers.get('set-cookie')?.split(';')[0], json: await res.json() };
+    };
+    const first = await call('/api/me');
+    const rem = first.json.remember;
+    assert.ok(rem, 'someone is remembered here: the page asks the relay');
+    assert.equal(rem.page, 'https://relay.example/Earworm/remember/');
+    assert.equal(rem.origin, PUBLIC);
+    assert.equal(rem.host, seed.hostId);
+    assert.equal((await call('/api/remember', { cookie: first.cookie, body: { key: 'x'.repeat(43) } })).json.ok, false, 'unknown key');
+    assert.equal((await call('/api/remember', { cookie: first.cookie, body: { key } })).json.ok, true);
+    const me = (await call('/api/me', { cookie: first.cookie })).json;
+    assert.equal(me.spotify?.name, 'Ana', 'logged in without Spotify’s screen');
+    assert.equal(me.remembered, true);
+    assert.equal(me.remember, null, 'logged in: nothing to look up');
+
+    await call('/api/spotify/logout', { cookie: first.cookie, body: {} });
+    await sleep(500); // saved to disk
+    const fresh = await call('/api/me');
+    assert.equal((await call('/api/remember', { cookie: fresh.cookie, body: { key } })).json.ok, false, 'forgotten after “Log out”');
+    assert.equal(fresh.json.remember, null, 'nobody left to remember: no detour');
+  } finally {
+    server4.kill();
+    fs.rmSync(file, { force: true });
+  }
+});
+
+await test('login state carries the host id and its signature of the game address', async () => {
+  const res = await raw3('/login', { host: new URL(PUBLIC).host, 'cf-connecting-ip': '203.0.113.9' });
+  const state = new URL(res.headers.location).searchParams.get('state').split('~');
+  assert.equal(state.length, 4);
+  assert.equal(Buffer.from(state[1], 'base64url').toString(), PUBLIC);
+  const key = await crypto.webcrypto.subtle.importKey('spki', Buffer.from(state[2], 'base64url'), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  assert.ok(await crypto.webcrypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, Buffer.from(state[3], 'base64url'), new TextEncoder().encode(`earworm-origin:${PUBLIC}`)));
+});
+
 server3.kill();
+fs.rmSync(process.env.EARWORM_REMEMBER_FILE, { force: true });
 console.log(failures ? `\n${failures} test(s) failed` : '\nall tests passed');
 if (failures) console.log(serverLog);
 process.exit(failures ? 1 : 0);

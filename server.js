@@ -3,7 +3,8 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { Server } from 'socket.io';
-import { createPkce, authorizeUrl, exchangeCode, SpotifyClient, hasStreaming } from './lib/spotify.js';
+import { createPkce, authorizeUrl, exchangeCode, SpotifyClient, hasStreaming, tokenHooks } from './lib/spotify.js';
+import { createRememberStore } from './lib/remember.js';
 import { Room } from './lib/room.js';
 import { chartTracks } from './lib/deezer.js';
 import { uid, roomCode, cleanName } from './lib/util.js';
@@ -37,6 +38,14 @@ let CLIENT_ID = process.env.SPOTIFY_CLIENT_ID !== undefined ? process.env.SPOTIF
 // this game has right now. SPOTIFY_RELAY overrides it; an empty value turns the relay off.
 const RELAY = (process.env.SPOTIFY_RELAY !== undefined ? process.env.SPOTIFY_RELAY : readConfig().spotifyRelay || '').trim();
 const SECURE = BASE_URL.startsWith('https://');
+// Remembered logins (see lib/remember.js): the relay's "remember" page sits next to its login page.
+const REMEMBER_PAGE = /\/callback\/?$/.test(RELAY) ? RELAY.replace(/callback\/?$/, 'remember/') : '';
+const remember = createRememberStore(process.env.EARWORM_REMEMBER_FILE || path.join(DATA_DIR, '.data', 'remembered.json'));
+const rememberedAuth = new WeakMap(); // a session's Spotify tokens -> its remembered login
+tokenHooks.onRefresh = (auth) => {
+  const id = rememberedAuth.get(auth);
+  if (id) remember.update(id, auth);
+};
 const PUBLIC_DIR = path.join(APP_DIR, 'public');
 const LOGOUT_AFTER_LEAVING_MS = 2 * 60 * 1000;
 
@@ -57,9 +66,9 @@ function isHostRequest(req) {
 const redirectFor = (req) => `${isHostRequest(req) ? LOCAL_URL : BASE_URL}/callback`;
 
 // ---------- sessions ----------
-// In memory only, with a browser-session cookie: nothing about a Spotify login is remembered.
-// A login lasts while you're on the site; leave for a couple of minutes (or close the
-// browser, or restart the server) and you log in to Spotify again next time.
+// In memory, with a browser-session cookie. A session lasts while you're on the site; leave for a
+// couple of minutes (or close the browser, or restart the server) and it ends. Your Spotify login
+// comes back by itself next time if this host remembers you (lib/remember.js); "Log out" forgets you.
 
 const sessions = new Map(); // sid -> session
 const sessionsByPlayer = new Map(); // playerId -> session
@@ -67,7 +76,7 @@ const sessionsByPlayer = new Map(); // playerId -> session
 function getSession(sid) {
   let s = sessions.get(sid);
   if (!s) {
-    s = { sid, playerId: uid(9), name: '', spotify: null, profile: null, oauth: null, roomCode: null, sockets: 0, logoutTimer: null };
+    s = { sid, playerId: uid(9), name: '', spotify: null, profile: null, oauth: null, roomCode: null, sockets: 0, logoutTimer: null, rememberId: null };
     sessions.set(sid, s);
     sessionsByPlayer.set(s.playerId, s);
   }
@@ -76,6 +85,7 @@ function getSession(sid) {
 
 function logOut(s) {
   s.spotify = null;
+  s.rememberId = null;
   s.profile = null;
   s.name = '';
   refreshPlayerInRooms(s);
@@ -160,7 +170,11 @@ app.get('/login', (req, res) => {
   // With the relay, Spotify always returns to the same registered page, which forwards to the
   // game address carried in `state` (so a new tunnel link needs no change in the dashboard).
   const gameOrigin = isHostRequest(req) ? LOCAL_URL : BASE_URL;
-  const state = RELAY ? `${uid(16)}~${Buffer.from(gameOrigin).toString('base64url')}` : uid(16);
+  // Then this host's id and its signature of the game address: the relay uses them to give this
+  // browser a key for this host, so it can be logged in automatically next time.
+  const state = RELAY
+    ? [uid(16), Buffer.from(gameOrigin).toString('base64url'), ...(REMEMBER_PAGE ? [remember.hostId, remember.signOrigin(gameOrigin)] : [])].join('~')
+    : uid(16);
   const redirectUri = RELAY || redirectFor(req);
   req.session.oauth = { verifier, state, redirectUri, returnTo: safeReturn(req.query.return) };
   res.redirect(authorizeUrl({ clientId: CLIENT_ID, redirectUri, state, challenge }));
@@ -180,6 +194,11 @@ app.get('/callback', async (req, res) => {
     const me = await new SpotifyClient(s.spotify, CLIENT_ID).me();
     s.profile = { id: me.id, name: me.display_name || me.id, image: me.images?.[0]?.url || null, product: me.product || null };
     s.name = cleanName(s.profile.name);
+    // The relay passed this browser's key for this host: remember the login under it.
+    if (REMEMBER_PAGE && remember.validKey(req.query.ew_key)) {
+      s.rememberId = remember.remember(String(req.query.ew_key), s.spotify, s.profile);
+      rememberedAuth.set(s.spotify, s.rememberId);
+    }
     refreshPlayerInRooms(s);
     res.redirect(back);
   } catch (e) {
@@ -192,8 +211,35 @@ app.get('/callback', async (req, res) => {
   }
 });
 
+// "Log out": also forgets the remembered login, so the next visit asks for Spotify again.
 app.post('/api/spotify/logout', (req, res) => {
+  remember.forget(req.session.rememberId);
   logOut(req.session);
+  res.json({ ok: true });
+});
+
+// Back with this browser's key for this host (from the relay's remember page): log in with the
+// login kept under it. Only the token is refreshed (no other Spotify request), so this works
+// even while Spotify has paused the app.
+app.post('/api/remember', async (req, res) => {
+  const s = req.session;
+  if (s.spotify) return res.json({ ok: true });
+  const rec = CLIENT_ID ? remember.find(req.body?.key) : null;
+  if (!rec) return res.json({ ok: false });
+  rememberedAuth.set(rec.auth, rec.id);
+  try {
+    await new SpotifyClient(rec.auth, CLIENT_ID).token();
+  } catch (e) {
+    // Refused for good (access removed in Spotify, or the app changed): forget it.
+    if (/token error/i.test(e.message)) remember.forget(rec.id);
+    return res.json({ ok: false, error: e.message });
+  }
+  s.spotify = rec.auth;
+  s.profile = rec.profile;
+  s.name = cleanName(rec.profile?.name || '');
+  s.rememberId = rec.id;
+  remember.update(rec.id, rec.auth);
+  refreshPlayerInRooms(s);
   res.json({ ok: true });
 });
 
@@ -214,6 +260,15 @@ app.get('/api/me', (req, res) => {
           }
         : null,
     spotifyConfigured: !!CLIENT_ID,
+    remembered: !!(s.spotify && s.rememberId), // logged in by itself next time
+    // Where to look for this browser's remembered login (only once someone has been remembered).
+    remember:
+      REMEMBER_PAGE && CLIENT_ID && !s.spotify && remember.count() > 0
+        ? (() => {
+            const origin = host ? LOCAL_URL : BASE_URL;
+            return { page: REMEMBER_PAGE, host: remember.hostId, origin, sig: remember.signOrigin(origin) };
+          })()
+        : null,
     host, // true on the computer running the game
     ...(host && {
       publicUrl: BASE_URL !== LOCAL_URL ? BASE_URL : null,
@@ -287,6 +342,21 @@ io.on('connection', (socket) => {
   let room = null;
   s.sockets++;
   clearTimeout(s.logoutTimer);
+
+  // This connection's network delay, measured by the server itself with round trips (so it
+  // can't be faked): half the fastest recent one is taken off this player's answer times.
+  const rtts = [];
+  const measureLag = () => {
+    const t0 = Date.now();
+    socket.timeout(5000).emit('net:ping', (err) => {
+      if (err) return;
+      rtts.push(Date.now() - t0);
+      if (rtts.length > 8) rtts.shift();
+    });
+  };
+  for (let i = 0; i < 3; i++) setTimeout(measureLag, 300 + i * 400);
+  const lagTimer = setInterval(measureLag, 10_000);
+  const oneWayLag = () => (rtts.length ? Math.min(...rtts) / 2 : 0);
 
   const leaveCurrent = (explicit) => {
     if (!room) return;
@@ -366,14 +436,17 @@ io.on('connection', (socket) => {
   socket.on('audio:mode', ({ mode } = {}) => room?.setAudio(s.playerId, mode));
   socket.on('settings:set', (settings) => room?.setSettings(s.playerId, settings));
   socket.on('game:start', () => room?.start(s.playerId));
-  socket.on('answer', ({ choiceId } = {}) => room?.answer(s.playerId, choiceId));
-  socket.on('track:like', async ({ index } = {}, ack) => {
+  socket.on('answer', ({ choiceId } = {}) => room?.answer(s.playerId, choiceId, oneWayLag()));
+  // Clock sync: browsers measure round trips to know the server's time to a few ms.
+  socket.on('time:ping', (ack) => typeof ack === 'function' && ack(Date.now()));
+  socket.on('track:like', async ({ index, like = true } = {}, ack) => {
     if (typeof ack !== 'function') return;
     if (!room) return ack({ ok: false, error: 'Join a room first.' });
-    ack(await room.likeTrack(s.playerId, Number(index)));
+    ack(await room.likeTrack(s.playerId, Number(index), like !== false));
   });
   socket.on('game:lobby', () => room?.backToLobby(s.playerId));
   socket.on('disconnect', () => {
+    clearInterval(lagTimer);
     leaveCurrent(false);
     s.sockets = Math.max(0, s.sockets - 1);
     // Left the site (not just a reload): forget the Spotify login.
