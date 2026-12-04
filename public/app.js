@@ -407,6 +407,7 @@ function viewDeezer(me) {
     <input class="input" id="deezer-link" style="margin-top:12px" placeholder="${d?.profile ? 'Add another Deezer playlist or album link' : 'https://www.deezer.com/profile/…'}" aria-label="Deezer profile, playlist or album link" value="${esc(S.deezerDraft || '')}" autocomplete="off" spellcheck="false">
     ${(d?.available?.length || extra.length) ? `<div class="source-list">${[...(d?.available || []), ...extra].map(row).join('')}</div>` : ''}
     ${!d?.profile && extra.length ? `<button class="btn btn-small btn-ghost" data-action="deezer-clear" style="margin-top:8px">Remove all Deezer lists</button>` : ''}
+    ${S.me?.remembering && (d?.profile || extra.length) ? '<p class="small muted" style="margin:8px 0 0">Saved for next time: on this host’s next games, your Deezer music is back by itself. “Remove” forgets it.</p>' : ''}
   </section>`;
 }
 
@@ -527,7 +528,7 @@ function viewBlend(r, host, hostName) {
     ? '🎧 Everyone plays full songs through Spotify, so any song in the mix can come up.'
     : onClips.length === here.length
       ? 'Everyone hears 30-second clips, so only songs that have a clip are used.'
-      : `${onClips.map((p) => p.name).join(', ')} will hear 30-second clips, so only songs that have a clip are used. Everyone else hears the full song.`;
+      : `${onClips.map((p) => p.name).join(', ')} will hear 30-second clips, so everyone hears the same clip, in sync. Only songs that have a clip are used.`;
 
   return `<section class="card glass blend-card">
     <div class="row"><h2 class="h3">The blend</h2><span class="spacer"></span><span class="small muted">${plural(parts.length, 'source')}</span></div>
@@ -1656,16 +1657,17 @@ socket.on('connect_error', () => toast('Connection lost, retrying…'));
 // ---------------------------------------------------------------- boot
 
 /**
- * Remembered Spotify login. Coming back from the relay's remember page (#ew_remember=<key>):
- * log in with the key. Otherwise, if this host remembers people and we're not logged in, ask that
- * page once per tab (a half-second trip). Returns true when the page is leaving for it.
+ * Remembered players. Coming back from the relay's remember page (#ew_remember=<key>): hand the
+ * key to the host, which puts back what it remembers (Spotify login, name, Deezer music).
+ * Otherwise, on the first visit of this browser session, go and get the key (a half-second trip,
+ * once per tab). Returns true when the page is leaving for it.
  */
 async function resumeRememberedLogin() {
   const hash = new URLSearchParams(location.hash.slice(1));
   if (hash.has('ew_remember')) {
     const key = hash.get('ew_remember');
     history.replaceState(null, '', location.pathname + location.search);
-    if (key && key !== 'none' && !S.me?.spotify) {
+    if (key && key !== 'none') {
       const res = await fetch('/api/remember', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }) })
         .then((r) => r.json())
         .catch(() => ({}));
@@ -1674,7 +1676,7 @@ async function resumeRememberedLogin() {
     return false;
   }
   const rem = S.me?.remember;
-  if (!rem || S.me.spotify || rem.origin !== location.origin) return false;
+  if (!rem || rem.origin !== location.origin) return false;
   try {
     if (sessionStorage.getItem('ew-remember-asked')) return false;
     sessionStorage.setItem('ew-remember-asked', '1');

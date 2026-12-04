@@ -76,7 +76,8 @@ const sessionsByPlayer = new Map(); // playerId -> session
 function getSession(sid) {
   let s = sessions.get(sid);
   if (!s) {
-    s = { sid, playerId: uid(9), name: '', spotify: null, profile: null, oauth: null, roomCode: null, sockets: 0, logoutTimer: null, rememberId: null };
+    // rememberId: this browser's record on this host (lib/remember.js); savedDeezer: its Deezer music to put back
+    s = { sid, playerId: uid(9), name: '', spotify: null, profile: null, oauth: null, roomCode: null, sockets: 0, logoutTimer: null, rememberId: null, savedDeezer: null };
     sessions.set(sid, s);
     sessionsByPlayer.set(s.playerId, s);
   }
@@ -85,7 +86,6 @@ function getSession(sid) {
 
 function logOut(s) {
   s.spotify = null;
-  s.rememberId = null;
   s.profile = null;
   s.name = '';
   refreshPlayerInRooms(s);
@@ -211,9 +211,9 @@ app.get('/callback', async (req, res) => {
   }
 });
 
-// "Log out": also forgets the remembered login, so the next visit asks for Spotify again.
+// "Log out": also forgets the remembered Spotify login, so the next visit asks for Spotify again.
 app.post('/api/spotify/logout', (req, res) => {
-  remember.forget(req.session.rememberId);
+  remember.forgetSpotify(req.session.rememberId);
   logOut(req.session);
   res.json({ ok: true });
 });
@@ -221,26 +221,32 @@ app.post('/api/spotify/logout', (req, res) => {
 // Back with this browser's key for this host (from the relay's remember page): log in with the
 // login kept under it. Only the token is refreshed (no other Spotify request), so this works
 // even while Spotify has paused the app.
+// Everyone gets a key on their first visit, so their name and Deezer music can be kept too.
 app.post('/api/remember', async (req, res) => {
   const s = req.session;
-  if (s.spotify) return res.json({ ok: true });
-  const rec = CLIENT_ID ? remember.find(req.body?.key) : null;
-  if (!rec) return res.json({ ok: false });
-  rememberedAuth.set(rec.auth, rec.id);
-  try {
-    await new SpotifyClient(rec.auth, CLIENT_ID).token();
-  } catch (e) {
-    // Refused for good (access removed in Spotify, or the app changed): forget it.
-    if (/token error/i.test(e.message)) remember.forget(rec.id);
-    return res.json({ ok: false, error: e.message });
+  const key = req.body?.key;
+  if (!remember.validKey(key)) return res.json({ ok: false });
+  s.rememberId = remember.idOf(key);
+  const rec = remember.find(key);
+  if (rec?.name && !s.name) s.name = cleanName(rec.name);
+  if (rec?.deezer) s.savedDeezer = rec.deezer;
+  let error = null;
+  if (rec?.auth && !s.spotify && CLIENT_ID) {
+    rememberedAuth.set(rec.auth, rec.id);
+    try {
+      await new SpotifyClient(rec.auth, CLIENT_ID).token();
+      s.spotify = rec.auth;
+      s.profile = rec.profile;
+      s.name = cleanName(rec.profile?.name || s.name || '');
+      remember.update(rec.id, rec.auth);
+    } catch (e) {
+      // Refused for good (access removed in Spotify, or the app changed): forget the login.
+      if (/token error/i.test(e.message)) remember.forgetSpotify(rec.id);
+      error = e.message;
+    }
   }
-  s.spotify = rec.auth;
-  s.profile = rec.profile;
-  s.name = cleanName(rec.profile?.name || '');
-  s.rememberId = rec.id;
-  remember.update(rec.id, rec.auth);
   refreshPlayerInRooms(s);
-  res.json({ ok: true });
+  res.json({ ok: true, spotify: !!s.spotify, error });
 });
 
 app.get('/api/me', (req, res) => {
@@ -260,10 +266,11 @@ app.get('/api/me', (req, res) => {
           }
         : null,
     spotifyConfigured: !!CLIENT_ID,
-    remembered: !!(s.spotify && s.rememberId), // logged in by itself next time
-    // Where to look for this browser's remembered login (only once someone has been remembered).
+    remembered: !!(s.spotify && remember.hasSpotify(s.rememberId)), // logged in by itself next time
+    remembering: !!s.rememberId, // name and Deezer music are kept for next time
+    // Where to get this browser's key for this host (once per visit).
     remember:
-      REMEMBER_PAGE && CLIENT_ID && !s.spotify && remember.count() > 0
+      REMEMBER_PAGE && !s.rememberId
         ? (() => {
             const origin = host ? LOCAL_URL : BASE_URL;
             return { page: REMEMBER_PAGE, host: remember.hostId, origin, sig: remember.signOrigin(origin) };
@@ -375,7 +382,15 @@ io.on('connection', (socket) => {
     room = r;
     s.roomCode = r.code;
     r.join(playerInfo(s), socket.id);
+    if (!s.spotify) remember.set(s.rememberId, 'name', s.name); // a guest's name, for next time
+    r.restoreDeezer(s.playerId, s.savedDeezer); // their Deezer music, as they left it
     ack?.({ ok: true, code: r.code });
+  };
+  // Keep this player's Deezer music for next time (after each change).
+  const keepDeezer = () => {
+    if (!room) return;
+    s.savedDeezer = room.deezerOf(s.playerId);
+    remember.set(s.rememberId, 'deezer', s.savedDeezer);
   };
 
   socket.on('room:create', ({ name } = {}, ack) => enter(createRoom(), name, ack));
@@ -426,13 +441,21 @@ io.on('connection', (socket) => {
     if (typeof ack !== 'function') return;
     if (!room) return ack({ ok: false, error: 'Join a room first.' });
     try {
-      ack(await room.addDeezer(s.playerId, String(text || '').slice(0, 2000)));
+      const result = await room.addDeezer(s.playerId, String(text || '').slice(0, 2000));
+      if (result.ok) keepDeezer();
+      ack(result);
     } catch {
       ack({ ok: false, error: 'Deezer didn’t answer. Try again in a moment.' });
     }
   });
-  socket.on('deezer:toggle', ({ id } = {}) => room?.toggleDeezer(s.playerId, String(id || '')));
-  socket.on('deezer:clear', () => room?.clearDeezer(s.playerId));
+  socket.on('deezer:toggle', ({ id } = {}) => {
+    room?.toggleDeezer(s.playerId, String(id || ''));
+    keepDeezer();
+  });
+  socket.on('deezer:clear', () => {
+    room?.clearDeezer(s.playerId);
+    keepDeezer(); // "Remove" also forgets it
+  });
   socket.on('audio:mode', ({ mode } = {}) => room?.setAudio(s.playerId, mode));
   socket.on('settings:set', (settings) => room?.setSettings(s.playerId, settings));
   socket.on('game:start', () => room?.start(s.playerId));

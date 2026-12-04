@@ -61,12 +61,12 @@ How it works and what it allows: the game's address travels in the login's `stat
 
 ### Log in once
 
-Players log in to Spotify once; after that, opening the host's link logs them in by itself, even though the link is new at every launch.
+Players log in to Spotify once; after that, opening the host's link logs them in by itself, even though the link is new at every launch. Players without Spotify get the same for their name and their Deezer music (profile and ticked lists): next time they open the link, both are back.
 
 - The relay's address never changes, so it keeps one random secret per browser. At login it gives the host a key derived from it (`HMAC(secret, host id)`), and the host keeps that player's Spotify login under a hash of the key, in its data folder (`.data/remembered.json`, or `%LOCALAPPDATA%\Earworm\.data` for the exe).
-- Next time, the game page takes a quick detour through `docs/remember/`, which returns the same key, and the host logs the player in. The detour only happens once someone has been remembered on that host, and only when the page is reachable.
+- The game page takes a quick detour through `docs/remember/` once per browser tab, which returns the same key (making the browser's secret on a first visit), and the host restores what it kept under it. The detour only happens when the page is reachable.
 - The host id is the host's public key, and the host signs every game address it sends to the relay. The relay only hands a key to an address the host signed, so another game can't collect keys meant for this host.
-- "Log out" forgets the player on that host. Logins unused for 90 days are forgotten. Whoever runs the host keeps its players' Spotify logins on their computer: only remember people who trust the host.
+- "Log out" forgets the player's Spotify login on that host, and "Remove all Deezer lists" forgets their Deezer music. Logins unused for 90 days are forgotten. Whoever runs the host keeps its players' Spotify logins on their computer: only remember people who trust the host.
 
 ## Who hears what
 
@@ -74,6 +74,8 @@ Players log in to Spotify once; after that, opening the host's link logs them in
 | --- | --- |
 | Spotify Premium, computer browser | the full song |
 | Phone, no Premium, Deezer, copy-paste | a 30-second clip |
+
+If anyone in the room hears clips, everyone does: a clip is its own part of the song, so it's the only way the whole room hears the same thing at the same time.
 
 ## Develop
 

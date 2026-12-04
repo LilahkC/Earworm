@@ -17,10 +17,11 @@
     // A game opens this page (its own address changes at every launch, this one doesn't) with:
     //   return: where to go back to, host: the host's id (public key), origin: the game's address,
     //   sig: the host's signature of that address.
-    // If this browser logged in to Spotify through ../callback/ before, it has a secret here, and
-    // the game gets back this browser's key for that host (HMAC(secret, host id)) in the address
-    // fragment (#ew_remember=…), which the host uses to log the player in. Otherwise
-    // #ew_remember=none. The key only goes to an address the host itself signed.
+    // The game gets back this browser's key for that host (HMAC(secret, host id), the secret being
+    // made here on the first visit) in the address fragment (#ew_remember=…). The host keeps what
+    // it remembers about the player under it: their Spotify login, name and Deezer music. If the
+    // browser can't keep a secret, #ew_remember=none. The key only goes to an address the host
+    // itself signed.
     function allowedOrigin(origin) {
       return /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(origin) || // Earworm launcher links
         /^https:\/\/[a-z0-9-]+\.onrender\.com$/.test(origin) || // Render deploys
@@ -45,9 +46,16 @@
     }
     function deviceSecret() {
       try {
-        return localStorage.getItem('earworm-device');
+        var s = localStorage.getItem('earworm-device');
+        if (!s) {
+          var b = new Uint8Array(32);
+          crypto.getRandomValues(b);
+          s = toB64url(b);
+          localStorage.setItem('earworm-device', s);
+        }
+        return s;
       } catch (e) {
-        return null;
+        return null; // storage blocked: nothing remembered
       }
     }
     function hostKey(secret, hostId) {

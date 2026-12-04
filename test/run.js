@@ -579,6 +579,11 @@ await test('someone on clips: only songs with a clip are used', async () => {
   assert.equal(room.game.rounds.length, 3);
   assert.ok(room.game.rounds.every((r) => r.track.preview && r.track.spotifyId));
   assert.ok(room.game.warnings.some((w) => /Only found 3/.test(w)));
+  for (const who of ['a', 'b']) {
+    const g = room.view(who).game;
+    assert.equal(g.spotifyUri, null, 'the Spotify player hears the same clip, not another part of the song');
+    assert.ok(g.audio);
+  }
   room.destroy();
 });
 
@@ -1610,7 +1615,10 @@ await test('relay pages: same key at login and on return, only for addresses the
     runPage('remember', `?${new URLSearchParams({ host: store.hostId, origin: o, sig: store.signOrigin(sigFor), return: ret })}`, b);
   const back = await ask(browser, newOrigin);
   assert.equal(back.replaced, `${newOrigin}/r/ABCD#ew_remember=${key}`, 'next launch: the same key comes back');
-  assert.equal((await ask(newBrowser(), newOrigin)).replaced, `${newOrigin}/r/ABCD#ew_remember=none`, 'a browser that never logged in');
+  const firstVisit = (await ask(newBrowser(), newOrigin)).replaced;
+  assert.ok(firstVisit.startsWith(`${newOrigin}/r/ABCD#ew_remember=`), firstVisit);
+  assert.match(firstVisit.split('#ew_remember=')[1], /^[A-Za-z0-9_-]{43}$/, 'a first visit gets its own key too (for its name and Deezer music)');
+  assert.ok(!firstVisit.endsWith(key));
   assert.equal((await ask(browser, evil, newOrigin)).replaced, `${evil}/r/ABCD#ew_remember=none`, 'unsigned address: no key');
   const offsite = await ask(browser, newOrigin, newOrigin, 'https://elsewhere.example/r/ABCD');
   assert.equal(offsite.replaced, null, 'never sends anyone to another site');
@@ -1651,8 +1659,10 @@ await test('a remembered player opens the link and is logged in; “Log out” f
     assert.equal(rem.page, 'https://relay.example/Earworm/remember/');
     assert.equal(rem.origin, PUBLIC);
     assert.equal(rem.host, seed.hostId);
-    assert.equal((await call('/api/remember', { cookie: first.cookie, body: { key: 'x'.repeat(43) } })).json.ok, false, 'unknown key');
-    assert.equal((await call('/api/remember', { cookie: first.cookie, body: { key } })).json.ok, true);
+    const unknown = (await call('/api/remember', { body: { key: 'x'.repeat(43) } })).json;
+    assert.deepEqual([unknown.ok, unknown.spotify], [true, false], 'an unknown key: a first visit, not logged in');
+    assert.equal((await call('/api/remember', { body: { key: 'bad' } })).json.ok, false, 'not a key');
+    assert.equal((await call('/api/remember', { cookie: first.cookie, body: { key } })).json.spotify, true);
     const me = (await call('/api/me', { cookie: first.cookie })).json;
     assert.equal(me.spotify?.name, 'Ana', 'logged in without Spotify’s screen');
     assert.equal(me.remembered, true);
@@ -1661,10 +1671,86 @@ await test('a remembered player opens the link and is logged in; “Log out” f
     await call('/api/spotify/logout', { cookie: first.cookie, body: {} });
     await sleep(500); // saved to disk
     const fresh = await call('/api/me');
-    assert.equal((await call('/api/remember', { cookie: fresh.cookie, body: { key } })).json.ok, false, 'forgotten after “Log out”');
-    assert.equal(fresh.json.remember, null, 'nobody left to remember: no detour');
+    assert.ok(fresh.json.remember, 'a new visit still gets its key');
+    const back = (await call('/api/remember', { cookie: fresh.cookie, body: { key } })).json;
+    assert.deepEqual([back.ok, back.spotify], [true, false], 'the Spotify login was forgotten after “Log out”');
+    assert.equal((await call('/api/me', { cookie: fresh.cookie })).json.remember, null, 'key known: no second detour');
   } finally {
     server4.kill();
+    fs.rmSync(file, { force: true });
+  }
+});
+
+await test('Deezer music comes back as the player left it', async () => {
+  const lists = [
+    { id: 'L1', kind: 'playlist', name: 'Loved tracks', loved: true, total: 50 },
+    { id: 'P2', kind: 'playlist', name: 'Road trip', total: 30 },
+    { id: 'P3', kind: 'playlist', name: 'Chill', total: 20 },
+  ];
+  const deezer = { ...DEEZER_NONE, profile: async () => ({ profile: { id: '77', name: 'Gus on Deezer', image: null }, playlists: lists }) };
+  const room = new Room('DZR9', { emit: () => {}, spotifyFor: () => null, deezer });
+  room.join({ id: 'g', name: 'Gus', spotify: false }, 'g');
+  await room.restoreDeezer('g', { profile: { id: '77', name: 'Gus on Deezer' }, picks: [lists[1], lists[2]] });
+  const d = room.players.get('g').deezer;
+  assert.deepEqual(d.picks.map((x) => x.id), ['P2', 'P3'], 'the same picks, not the default Loved tracks');
+  assert.equal(d.available.length, 3, 'the profile’s lists are there to pick more');
+  assert.deepEqual(room.deezerOf('g').picks.map((x) => x.id), ['P2', 'P3']);
+  await room.restoreDeezer('g', { picks: [lists[0]] });
+  assert.deepEqual(room.players.get('g').deezer.picks.map((x) => x.id), ['P2', 'P3'], 'never overwrites what’s already there');
+  room.clearDeezer('g');
+  assert.equal(room.deezerOf('g'), null);
+  room.destroy();
+});
+
+await test('a guest’s name and Deezer playlist are back on the next launch, without pasting anything', async () => {
+  const file = tmpFile('store5');
+  const PORT5 = 3095;
+  const start = () => {
+    const srv = spawn(process.execPath, ['server.js'], {
+      cwd: root,
+      env: { ...process.env, PORT: String(PORT5), BASE_URL: PUBLIC, SPOTIFY_CLIENT_ID: '', SPOTIFY_RELAY: RELAY, EARWORM_REMEMBER_FILE: file, EARWORM_FAST_TIMERS: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const ready = new Promise((resolve) => srv.stdout.on('data', (d) => String(d).includes('running') && resolve()));
+    return { srv, ready };
+  };
+  const asFriend = { host: new URL(PUBLIC).host, 'cf-connecting-ip': '203.0.113.9' };
+  const visit = async (key) => {
+    const res = await fetch(`http://127.0.0.1:${PORT5}/api/me`, { headers: asFriend });
+    const cookie = res.headers.get('set-cookie').split(';')[0];
+    await fetch(`http://127.0.0.1:${PORT5}/api/remember`, { method: 'POST', headers: { ...asFriend, cookie, 'content-type': 'application/json' }, body: JSON.stringify({ key }) });
+    const me = await (await fetch(`http://127.0.0.1:${PORT5}/api/me`, { headers: { ...asFriend, cookie } })).json();
+    const sock = connect(`http://127.0.0.1:${PORT5}`, { extraHeaders: { cookie }, transports: ['websocket'] });
+    const c = { sock, me, state: null, waiters: [] };
+    sock.on('room:state', (st) => {
+      c.state = st;
+      c.waiters = c.waiters.filter((w) => !w(st));
+    });
+    return c;
+  };
+  const key = 'G'.repeat(43);
+  let run = start();
+  try {
+    await run.ready;
+    const first = await visit(key);
+    assert.equal(first.me.name, '', 'a new guest: no name yet');
+    assert.ok((await emit(first, 'room:create', { name: 'Gus' })).ok);
+    const added = await emit(first, 'deezer:add', { text: 'https://www.deezer.com/playlist/1109890291' });
+    assert.ok(added.ok, added.error);
+    await sleep(500); // saved
+    first.sock.disconnect();
+    run.srv.kill();
+
+    run = start(); // the host's next launch
+    await run.ready;
+    const next = await visit(key);
+    assert.equal(next.me.name, 'Gus', 'the name is back: a room link joins straight away');
+    assert.ok((await emit(next, 'room:create', {})).ok, 'no need to type the name');
+    const st = await until(next, (x) => x.players[0]?.deezer?.picks?.length);
+    assert.equal(st.players[0].deezer.picks[0].id, '1109890291', 'the Deezer playlist is back');
+    next.sock.disconnect();
+  } finally {
+    run.srv.kill();
     fs.rmSync(file, { force: true });
   }
 });
