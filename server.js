@@ -458,7 +458,11 @@ io.on('connection', (socket) => {
   });
   socket.on('audio:mode', ({ mode } = {}) => room?.setAudio(s.playerId, mode));
   socket.on('settings:set', (settings) => room?.setSettings(s.playerId, settings));
-  socket.on('game:start', () => room?.start(s.playerId));
+  socket.on('game:start', (_data, ack) => {
+    const res = room ? room.startWhenReady(s.playerId) : { ok: false };
+    if (typeof ack === 'function') ack(res);
+  });
+  socket.on('ready:set', ({ ready } = {}) => room?.setReady(s.playerId, ready));
   socket.on('answer', ({ choiceId } = {}) => room?.answer(s.playerId, choiceId, oneWayLag()));
   // Clock sync: browsers measure round trips to know the server's time to a few ms.
   socket.on('time:ping', (ack) => typeof ack === 'function' && ack(Date.now()));

@@ -332,6 +332,7 @@ function viewLobby() {
                 <div class="name">${esc(p.name)}
                   ${p.id === r.hostId ? '<span class="badge host">Host</span>' : ''}
                   ${p.id === r.you ? '<span class="badge you">You</span>' : ''}
+                  ${p.connected && p.id !== r.hostId ? (p.ready ? '<span class="badge ready">✓ Ready</span>' : '<span class="badge not-ready">Not ready</span>') : ''}
                   ${p.audio === 'spotify'
                     ? '<span class="badge spotify" title="Plays full songs through Spotify">Full songs</span>'
                     : p.audio === 'deezer' ? '<span class="badge deezer" title="Plays full songs in their Deezer tab">Full songs · Deezer</span>'
@@ -546,6 +547,31 @@ function submitRounds(text) {
   if (n !== S.room?.settings.rounds) socket.emit('settings:set', { rounds: n });
 }
 
+/** Host: "Start game", only once everyone else said they're ready. Others: their own Ready button. */
+function startRow(r, host, hostName, here) {
+  const waiting = here.filter((p) => p.id !== r.hostId && !p.ready);
+  if (host) {
+    const names = waiting.map((p) => esc(p.name)).join(', ');
+    return `<div class="start-row">
+      <button class="btn btn-primary btn-big ${waiting.length ? '' : 'btn-glow'}" data-action="start" ${waiting.length ? 'disabled aria-disabled="true"' : ''}>▶ Start game</button>
+      <span class="muted small">${here.length < 2
+        ? 'Share the code. Or play solo to warm up.'
+        : waiting.length
+          ? `Waiting for ${names} to be ready…`
+          : 'Everyone is ready!'}</span>
+    </div>`;
+  }
+  const me = here.find((p) => p.id === r.you);
+  const ready = !!me?.ready;
+  const others = waiting.filter((p) => p.id !== r.you).length;
+  return `<div class="start-row">
+    <button class="btn btn-big ${ready ? 'btn-ready on' : 'btn-primary btn-glow'}" data-action="ready" data-value="${!ready}" aria-pressed="${ready}">${ready ? '✓ Ready' : 'I’m ready'}</button>
+    <span class="muted small">${ready
+      ? (others ? `Waiting for ${plural(others, 'more player')} to be ready, then ${esc(hostName)} starts the game. Click again if you’re not ready anymore.` : `Everyone is ready. Waiting for ${esc(hostName)} to start the game…`)
+      : 'Click when you’re ready. The host can start once everyone is.'}</span>
+  </div>`;
+}
+
 function viewBlend(r, host, hostName) {
   const contributors = r.players.filter((p) => (p.spotify && (p.sources.liked || p.sources.playlists.length)) || p.pasted?.count || p.deezer?.picks?.length);
   const parts = contributors.map((p) => ({ id: p.id, name: p.name, n: p.estimate }));
@@ -587,12 +613,7 @@ function viewBlend(r, host, hostName) {
       <div class="setting"><span>Avoid songs already played <span class="small muted">(in this room)</span></span>${tog('noRepeats', 'Avoid songs already played in this room')}</div>
     </div>
     <p class="small muted" style="margin:16px 0 0">${esc(audioNote)}</p>
-    <div class="start-row">
-      ${host
-        ? `<button class="btn btn-primary btn-big btn-glow" data-action="start">▶ Start game</button>
-           <span class="muted small">${here.length < 2 ? 'Share the code. Or play solo to warm up.' : 'Everyone ready?'}</span>`
-        : `<span class="muted">Waiting for ${esc(hostName)} to start the game…</span>`}
-    </div>
+    ${startRow(r, host, hostName, here)}
   </section>`;
 }
 
@@ -607,7 +628,8 @@ function viewLoading() {
   </div></div>`;
 }
 
-function ranking(players, { counting = false, showAnswered = false } = {}) {
+/** `gained`: show what everyone won this round (the whole reveal); `counting`: animate it (the reveal's first draw only). */
+function ranking(players, { gained = false, counting = false, showAnswered = false } = {}) {
   const sorted = [...players].sort((a, b) => b.score - a.score);
   return `<ul class="ranking">${sorted.map((p, i) => `
     <li class="rank ${p.id === S.room.you ? 'me' : ''} ${i === 0 && p.score > 0 ? 'lead' : ''}" data-id="${esc(p.id)}" style="${p.connected ? '' : 'opacity:.45'}">
@@ -619,7 +641,7 @@ function ranking(players, { counting = false, showAnswered = false } = {}) {
       </span>
       <span style="text-align:right">
         <span class="pts" ${counting && p.lastPoints ? `data-count-from="${p.score - p.lastPoints}" data-count-to="${p.score}"` : ''}>${fmt(counting ? p.score - p.lastPoints : p.score)}</span>
-        ${counting && p.lastPoints ? `<span class="delta">+${fmt(p.lastPoints)}</span>` : ''}
+        ${gained ? `<span class="delta ${p.lastPoints ? '' : 'zero'} ${counting ? '' : 'still'}">+${fmt(p.lastPoints || 0)}</span>` : ''}
       </span>
       ${kickButton(p)}
     </li>`).join('')}</ul>`;
@@ -726,13 +748,13 @@ function viewGame(fresh) {
     </div>
     <aside class="card glass">
       <h2 class="h3">Ranking</h2>
-      ${ranking(r.players, { counting: !!reveal && fresh, showAnswered: !reveal })}
+      ${ranking(r.players, { gained: !!reveal, counting: !!reveal && fresh, showAnswered: !reveal })}
       <label class="vol">🔈<input type="range" id="volume" min="0" max="1" step="0.05" value="${volume}" aria-label="Volume">🔊</label>
     </aside>
   </div>`;
 }
 
-/** The game's highlights, under the podium. */
+/** The game's highlights, under the podium (3 of them, picked at random by the server). */
 function bestOfView(list, fresh) {
   if (!list?.length) return '';
   const names = (who) => who.map((p) => `<b style="color:${colorOf(p.id)}">${esc(p.name)}</b>`).join(' & ');
@@ -1694,7 +1716,11 @@ const actions = {
   },
   start() {
     unlockAudio(); // on this click, so the first clip can play on its own
-    socket.emit('game:start');
+    socket.emit('game:start', {}, (res) => { if (res && !res.ok && res.error) toast(res.error); });
+  },
+  ready(e, el) {
+    unlockAudio(); // the game may start without another click from this player
+    socket.emit('ready:set', { ready: el.dataset.value === 'true' });
   },
   answer(e, el) {
     const g = S.room?.game;

@@ -902,6 +902,44 @@ await test('“Best of the game”: fastest, streak, buzzer, sharpest, 6.7 s, ea
   assert.ok(!solo.some((h) => ['buzzer', 'hardest', 'library'].includes(h.key)), 'alone: no awards that need others');
 });
 
+await test('“Best of”: the newer awards (average, last second, own goal, comeback, red herring…)', () => {
+  const names = { a: 'Ann', b: 'Bob', c: 'Cy' };
+  const choices = [{ id: 'a', title: 'Right one', correct: true }, { id: 'b', title: 'Decoy B' }, { id: 'c', title: 'Decoy C' }, { id: 'd', title: 'Decoy D' }];
+  const R = (title, owners, results, missed = []) => ({ track: T(title, `${title} artist`, { image: `https://img/${title}` }), owners, choices, results, missed });
+  const ok = (id, ms, points = 900) => ({ id, choiceId: 'a', correct: true, ms, points });
+  const no = (id, ms, choiceId = 'b') => ({ id, choiceId, correct: false, ms, points: 0 });
+  const rounds = [
+    R('One', ['a'], [ok('a', 1000), ok('b', 2000), ok('c', 8000, 500)]),
+    R('Two', ['a', 'b'], [no('a', 500), no('b', 3000), ok('c', 4000)]),
+    R('Three', ['b'], [ok('a', 1200), ok('b', 2200), no('c', 5000, 'c')]),
+    R('Four', ['c'], [ok('a', 1500), no('b', 2500, 'd'), ok('c', 3000)], []),
+    R('Five', ['c'], [ok('c', 900, 980)], ['a', 'b']),
+    R('Six', ['a'], [ok('c', 800, 980)], ['a', 'b']),
+  ];
+  const list = bestOf(rounds, (id) => names[id]);
+  const get = (key) => list.find((h) => h.key === key);
+  const who = (key) => get(key)?.who.map((p) => p.name).sort();
+  assert.deepEqual(who('average'), ['Ann'], 'Ann 1.2 s per right answer');
+  assert.deepEqual(who('lastsecond'), ['Cy']);
+  assert.match(get('lastsecond').detail, /8\.0 s on “One”/);
+  assert.deepEqual(who('trigger'), ['Ann'], 'wrong in 0.5 s');
+  assert.deepEqual(who('owngoal'), ['Ann'], 'Ann missed “Two” and “Six”, her own');
+  assert.match(get('owngoal').detail, /missed 2 of their own songs/);
+  assert.deepEqual(who('herring'), ['Ann', 'Bob'], 'both took “Decoy B” on “Two”');
+  assert.match(get('herring').detail, /Decoy B.*“Two”/);
+  assert.ok(!get('split'), 'never 3 different answers on one song');
+  const split = bestOf([R('Mixed', ['a'], [no('a', 900, 'b'), no('b', 900, 'c'), ok('c', 900)])], (id) => names[id]).find((h) => h.key === 'split');
+  assert.match(split.detail, /“Mixed”.*3 different answers/);
+  assert.deepEqual(who('common'), ['Ann', 'Bob']);
+  assert.match(get('common').detail, /^both have “Two”/);
+  assert.deepEqual(who('silent'), ['Ann', 'Bob'], 'no answer on the last two');
+  assert.deepEqual(who('comeback'), ['Cy'], 'last at halfway, first at the end');
+  assert.match(get('comeback').detail, /from 3rd at halfway to 1st/);
+  assert.deepEqual(who('finish'), ['Cy']);
+  assert.ok(list.every((h) => h.key && h.icon && h.title && Array.isArray(h.who) && typeof h.detail === 'string'), 'every award has what the end screen needs');
+  assert.equal(new Set(list.map((h) => h.key)).size, list.length, 'no award twice');
+});
+
 await test('a right answer in 6.7 s is worth ×1.5', () => {
   assert.equal(isSixSeven(6700), true);
   assert.equal(isSixSeven(6660), true, 'shows as 6.7 s');
@@ -1363,6 +1401,8 @@ await test('the server measures each player’s lag itself and credits it on ans
   await until(far, (st) => st.players.length === 2);
   far.sock.emit('settings:set', { rounds: 1, roundTime: 10 });
   await until(far, (st) => st.settings.rounds === 1);
+  near.sock.emit('ready:set', { ready: true });
+  await until(far, (st) => st.players.every((p) => p.id === st.hostId || p.ready));
   await sleep(1800); // the server's first round trips
   far.sock.emit('game:start');
   const q = await until(far, (st) => st.game?.phase === 'question', 45000);
@@ -1402,7 +1442,15 @@ await test('create, join, play 5 rounds, scores add up', async () => {
   guest.sock.emit('game:start'); // not host: ignored
   await sleep(200);
   assert.equal(host.state.state, 'lobby');
-  host.sock.emit('game:start');
+  // The guest isn't ready yet: the host can't start.
+  const early = await emit(host, 'game:start', {});
+  assert.equal(early.ok, false);
+  assert.match(early.error, /Guest/);
+  await sleep(200);
+  assert.equal(host.state.state, 'lobby');
+  guest.sock.emit('ready:set', { ready: true });
+  await until(host, (s) => s.players.find((p) => p.name === 'Guest')?.ready === true);
+  assert.equal((await emit(host, 'game:start', {})).ok, true);
 
   let hostCorrect = 0;
   for (let i = 0; i < 5; i++) {
@@ -1424,11 +1472,15 @@ await test('create, join, play 5 rounds, scores add up', async () => {
   }
   const fin = await until(host, (s) => s.state === 'final');
   assert.equal(fin.final.tracks.length, 5);
+  assert.ok(fin.final.bestOf.length >= 1 && fin.final.bestOf.length <= 3, 'at most 3 awards at the end');
+  const guestFin = await until(guest, (s) => s.state === 'final');
+  assert.deepEqual(guestFin.final.bestOf, fin.final.bestOf, 'the same 3 for everyone');
   const hp = fin.players.find((p) => p.id === fin.you);
   assert.equal(hp.score > 0, hostCorrect > 0);
 
   host.sock.emit('game:lobby');
-  await until(guest, (s) => s.state === 'lobby' && s.players.every((p) => p.score === 0));
+  const back = await until(guest, (s) => s.state === 'lobby' && s.players.every((p) => p.score === 0));
+  assert.ok(back.players.every((p) => !p.ready), 'everyone says they’re ready again for the next game');
 
   // host leaves -> guest becomes host
   host.sock.emit('room:leave');
@@ -1817,6 +1869,33 @@ await test('players who join during a game count in the next game’s split', as
   await room.start('h');
   assert.equal(room.state, 'playing', room.notice || '');
   assert.deepEqual(room.game.mix.map((m) => [m.name, m.rounds]).sort(), [['Deez', 3], ['Host', 3], ['Late', 3]], '3 rounds each');
+  room.destroy();
+});
+
+await test('the host can only start once everyone is ready', async () => {
+  const room = new Room('RDY1', { emit: () => {}, spotifyFor: () => null, deezer: DEEZER_NONE });
+  room.join({ id: 'h', name: 'Host', spotify: false }, 'h');
+  assert.deepEqual(room.notReady(), [], 'alone: the host doesn’t wait for anyone');
+  room.join({ id: 'a', name: 'Ann', spotify: false }, 'a');
+  room.join({ id: 'b', name: 'Bob', spotify: false }, 'b');
+  assert.equal(room.view('h').players.find((p) => p.id === 'a').ready, false);
+  let res = room.startWhenReady('h');
+  assert.equal(res.ok, false);
+  assert.match(res.error, /Ann, Bob/);
+  assert.equal(room.state, 'lobby');
+  room.setReady('a', true);
+  room.setReady('b', true);
+  room.setReady('b', false); // changed their mind
+  assert.match(room.startWhenReady('h').error, /^Waiting for Bob/);
+  assert.equal(room.startWhenReady('a').ok, false, 'only the host starts');
+  room.join({ id: 'c', name: 'Cat', spotify: false }, 'c');
+  room.socketGone('c', 'c'); // someone who left isn't waited for
+  assert.deepEqual(room.notReady().map((p) => p.id), ['b']);
+  room.setReady('b', true);
+  room.socketGone('b', 'b');
+  room.join({ id: 'b', name: 'Bob', spotify: false }, 'b2'); // a page reload keeps "ready"
+  assert.deepEqual(room.notReady(), []);
+  assert.equal(room.view('a').players.find((p) => p.id === 'b').ready, true);
   room.destroy();
 });
 

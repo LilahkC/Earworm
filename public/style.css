@@ -87,6 +87,7 @@ body.at-home .wall { opacity: .22; }
 .btn-ghost { background: transparent; }
 .btn-small { padding: 7px 12px; font-size: .85rem; }
 .btn-big { padding: 16px 28px; font-size: 1.1rem; }
+.btn-ready.on { background: rgba(125, 255, 161, .14); color: var(--good); border-color: var(--good); }
 .btn:focus-visible, input:focus-visible, .choice:focus-visible, button:focus-visible, a:focus-visible { outline: 3px solid var(--cyan); outline-offset: 2px; }
 
 .input {
@@ -116,6 +117,8 @@ body.at-home .wall { opacity: .22; }
 .badge.you { background: rgba(92, 225, 230, .14); color: var(--cyan); }
 .badge.spotify { background: rgba(30, 215, 96, .14); color: var(--spotify); }
 .badge.deezer { background: rgba(162, 56, 255, .16); color: var(--deezer); }
+.badge.ready { background: rgba(125, 255, 161, .14); color: var(--good); }
+.badge.not-ready { background: rgba(255, 255, 255, .06); color: var(--muted, #a99fc0); }
 
 .notice { border: 1px solid rgba(255, 93, 115, .4); background: rgba(255, 93, 115, .1); color: #ffd3da; padding: 12px 16px; border-radius: 14px; }
 .notice.info { border-color: rgba(92, 225, 230, .35); background: rgba(92, 225, 230, .08); color: #d4fbfc; }
@@ -406,6 +409,8 @@ kbd { font-family: var(--body); font-size: .8rem; font-weight: 700; padding: 1px
 .rank .st .ok { color: var(--good); font-weight: 700; }
 .rank .pts { display: block; font-family: var(--display); font-weight: 800; font-variant-numeric: tabular-nums; }
 .rank .delta { display: block; font-size: .75rem; color: var(--good); font-weight: 700; animation: rise .5s var(--spring) both; }
+.rank .delta.still { animation: none; }
+.rank .delta.zero { color: var(--muted); font-weight: 500; }
 .vol { display: flex; align-items: center; gap: 10px; margin-top: 14px; color: var(--muted); font-size: .85rem; }
 .vol input { flex: 1; accent-color: var(--lime); }
 
