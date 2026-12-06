@@ -15,7 +15,7 @@ import { normalizeSpotifyTrack, trackKey, cleanTitle, extractTrackIds, shuffle }
 import { SpotifyClient, spotifyPause, tokenHooks } from '../lib/spotify.js';
 import { createRememberStore } from '../lib/remember.js';
 import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly } from '../lib/deezer.js';
-import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS } from '../lib/room.js';
+import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS, isSixSeven, bestOf } from '../lib/room.js';
 import { isJapanese, romanizeKana, toEnglish, romanizeTitle } from '../lib/names.js';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -184,6 +184,7 @@ await test('"songs in common first" stays at most 20% of the game', async () => 
     );
     assert.equal(picked.filter((t) => t.owners.length > 1).length, 2);
     assert.deepEqual(countBy(picked, (t) => t.drawnFor), { me: 5, friend: 5 });
+    assert.ok(picked.slice(0, 2).every((t) => t.owners.length > 1), 'and they open the game');
   }
 });
 
@@ -192,27 +193,31 @@ function pagedSpotify(total) {
   client.asked = [];
   client.get = async (url) => {
     const offset = Number(url.match(/offset=(\d+)/)?.[1] || 0);
+    const limit = Number(url.match(/limit=(\d+)/)?.[1] || 50);
     client.asked.push(offset);
-    const n = Math.max(0, Math.min(50, total - offset));
+    const n = Math.max(0, Math.min(limit, total - offset));
     const items = Array.from({ length: n }, (_, i) => ({ track: { type: 'track', id: `t${offset + i}`, name: `Song ${offset + i}`, artists: [{ name: 'X' }] } }));
-    return { items, total, limit: 50, next: offset + 50 < total ? 'next' : null };
+    return { items, total, limit, next: offset + limit < total ? 'next' : null };
   };
   return client;
 }
 
-await test('big Spotify lists: 4 blocks spread over the whole list, never always the newest songs', async () => {
-  const parts = [0, 0, 0, 0];
-  let firstPage = 0;
-  for (let run = 0; run < 200; run++) {
+await test('big Spotify lists: 4 blocks spread over the whole list, every song with the same chance', async () => {
+  const reads = new Array(2000).fill(0);
+  const runs = 400;
+  for (let run = 0; run < runs; run++) {
     const client = pagedSpotify(2000);
     const out = await client.playlistTracks('p', 2000);
-    assert.equal(client.asked.length, 4, 'four requests only');
-    assert.equal(out.length, 200);
-    const offs = [...client.asked].sort((a, b) => a - b);
-    offs.forEach((o, i) => { assert.ok(o >= i * 500 && o + 50 <= (i + 1) * 500, `block ${i} inside its quarter (${o})`); parts[i]++; });
-    if (offs[0] === 0) firstPage++;
+    assert.ok(client.asked.length === 4 || client.asked.length === 5, 'four requests (five when a block wraps past the end)');
+    assert.ok(out.length >= 150 && out.length <= 200, `about 200 songs (two blocks can overlap a little): ${out.length}`);
+    for (const t of out) reads[Number(t.spotifyId.slice(1))]++;
   }
-  assert.ok(firstPage < 5, 'the newest songs are not in every game');
+  // Each song is read in about 10% of games (50 of every 500), the edges of each quarter too
+  // (before, the last songs of each quarter were never read).
+  for (const at of [0, 1, 499, 500, 999, 1500, 1999]) {
+    assert.ok(reads[at] / runs > 0.04 && reads[at] / runs < 0.18, `song ${at} read in ${reads[at]} of ${runs} games`);
+  }
+  assert.equal(reads.filter((n) => n === 0).length, 0, 'no song is left out');
   const small = pagedSpotify(70);
   assert.equal((await small.liked(70)).length, 70, 'a 70-song list is read whole');
   const mid = pagedSpotify(180);
@@ -220,7 +225,7 @@ await test('big Spotify lists: 4 blocks spread over the whole list, never always
   for (let run = 0; run < 10; run++) {
     const unknown = pagedSpotify(3000);
     const out = await unknown.liked(undefined);
-    assert.equal(unknown.asked.length, 5, 'size unknown: one request tells it, then 4 blocks');
+    assert.ok(unknown.asked.length === 5 || unknown.asked.length === 6, 'size unknown: one request tells it, then 4 blocks');
     assert.ok(!out.some((t) => t.spotifyId === 't0') || unknown.asked.filter((o) => o === 0).length === 2, 'the first page only counts if a block lands there');
     assert.ok(out.length >= 150 && new Set(out.map((t) => t.spotifyId)).size === out.length, 'no duplicates');
   }
@@ -479,11 +484,12 @@ await test('big Deezer lists: blocks spread over the whole list, not always the 
     for (let run = 0; run < 6; run++) {
       asked.length = 0;
       const out = await deezerCollectionTracks('playlist', '1', { max: 200 });
-      assert.equal(out.length, 200);
-      assert.equal(asked.length, 5, 'one request for the size, then 4 blocks');
+      assert.ok(out.length >= 150 && out.length <= 200, `about 200 songs (two blocks can overlap a little): ${out.length}`);
+      assert.ok(asked.length === 5 || asked.length === 6, 'one request for the size, then 4 blocks (one more when a block wraps past the end)');
       const blocks = asked.slice(1).sort((a, b) => a - b);
-      blocks.forEach((o, i) => assert.ok(o >= i * 1250 && o + 50 <= (i + 1) * 1250, `block ${i} inside its quarter (${o})`));
-      if (out.some((t) => t.deezerId <= 50) && blocks[0] > 50) fromTop++;
+      const wraps = asked.length === 6;
+      if (!wraps) blocks.forEach((o, i) => assert.ok(o >= i * 1250 && o < (i + 1) * 1250, `block ${i} starts inside its quarter (${o})`));
+      if (!wraps && out.some((t) => t.deezerId <= 50) && blocks[0] > 50) fromTop++;
     }
     assert.equal(fromTop, 0, 'the first page read for the size is not kept');
   } finally {
@@ -584,6 +590,36 @@ await test('someone on clips: only songs with a clip are used', async () => {
     assert.equal(g.spotifyUri, null, 'the Spotify player hears the same clip, not another part of the song');
     assert.ok(g.audio);
   }
+  room.destroy();
+});
+
+await test('Spotify and Deezer (extension) players: full songs for both, same start point', async () => {
+  const real = [T('Rolling in the Deep', 'Adele', { spotifyId: 'x1', durationMs: 228_000 }), T('Yellow', 'Coldplay', { spotifyId: 'x2', durationMs: 266_000 }), T('Halo', 'Beyoncé', { spotifyId: 'x3', durationMs: 261_000 })];
+  const room = audioRoom({ a: [...spotifyOnly('a'), ...real] }, { a: 'spotify', b: 'deezer' });
+  room.setSettings('a', { startAt: 'middle' });
+  assert.equal(room.players.get('b').audio, 'deezer');
+  await room.start('a');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.equal(room.game.clipsForAll, false, 'nobody on clips');
+  assert.equal(room.game.rounds.length, 3, 'songs Deezer doesn’t have are left out');
+  for (const who of ['a', 'b']) {
+    const g = room.view(who).game;
+    assert.match(g.spotifyUri, /^spotify:track:x/);
+    assert.match(g.deezerId, /^[0-9]+$/, 'the Deezer player gets the song’s Deezer id');
+    assert.ok(g.positionMs > 0, 'a mid-song start, the same for both');
+  }
+  room.setAudio('b', 'clips');
+  room.destroy();
+});
+
+await test('a Deezer (extension) player alone: Top Charts in full, no Spotify needed', async () => {
+  const room = audioRoom({}, { d: 'deezer' });
+  room.setSettings('d', { charts: true });
+  await room.start('d');
+  assert.equal(room.state, 'playing', room.notice || '');
+  const g = room.view('d').game;
+  assert.equal(room.game.clipsForAll, false);
+  assert.ok(g.deezerId && !g.spotifyUri);
   room.destroy();
 });
 
@@ -820,6 +856,77 @@ await test('everyone sees who clicked first, in order, but not what they picked'
   room.destroy();
 });
 
+await test('a faster right answer always scores more, even against a long streak', async () => {
+  const { room } = threePlayerRoom(false);
+  await room.start('me');
+  await sleep(COUNTDOWN_MS + 100);
+  room.players.get('a').streak = 9; // on a roll
+  const right = room.game.rounds[0].choices.find((c) => c.correct).id;
+  room.answer('me', right, 0);
+  await sleep(300);
+  room.answer('a', right, 0);
+  const ans = room.game.answers;
+  assert.ok(ans.get('me').points > ans.get('a').points, `me ${ans.get('me').points} vs a ${ans.get('a').points}`);
+  room.destroy();
+});
+
+await test('“Best of the game”: fastest, streak, buzzer, sharpest, 6.7 s, easiest, hardest, trickiest library', () => {
+  const names = { a: 'Ann', b: 'Bob', c: 'Cy' };
+  const R = (title, owner, results) => ({ track: T(title, `${title} artist`, { image: `https://img/${title}` }), owners: [owner], results });
+  const ok = (id, ms, extra = {}) => ({ id, correct: true, ms, points: 900, ...extra });
+  const no = (id, ms) => ({ id, correct: false, ms, points: 0 });
+  const rounds = [
+    R('One', 'a', [ok('b', 1200), ok('c', 2500), ok('a', 900)]),
+    R('Two', 'a', [ok('b', 800), no('c', 3000), ok('a', 4000)]),
+    R('Three', 'b', [no('a', 5000), no('c', 6000), no('b', 2000)]),
+    R('Four', 'b', [ok('b', 700), no('a', 6700), ok('c', 6700, { sixSeven: true })]),
+    R('Five', 'c', [ok('a', 3000)]),
+    { track: T('Never played', 'X'), owners: ['a'] }, // game ended early: no results
+  ];
+  const list = bestOf(rounds, (id) => names[id]);
+  const get = (key) => list.find((h) => h.key === key);
+  assert.equal(get('fastest').who[0].name, 'Bob');
+  assert.match(get('fastest').detail, /^0\.7 s on “Four”/);
+  assert.equal(get('fastest').image, 'https://img/Four');
+  assert.deepEqual(get('streak').who.map((p) => p.name).sort(), ['Ann', 'Bob'], 'both got rounds 1 and 2: a tie');
+  assert.match(get('streak').detail, /^2 right in a row/);
+  assert.deepEqual(get('buzzer').who.map((p) => p.name).sort(), ['Ann', 'Bob'], 'first right answer: Ann (1, 5), Bob (2, 4)');
+  assert.match(get('buzzer').detail, /2 times/);
+  assert.deepEqual(get('sharpest').who.map((p) => p.name).sort(), ['Ann', 'Bob']);
+  assert.match(get('sixseven').detail, /Cy ×1/);
+  assert.equal(get('easiest').detail, '“One” by One artist: 3 right, 1.5 s on average');
+  assert.match(get('hardest').detail, /“Three”.*nobody got it/);
+  assert.equal(get('library').who[0].name, 'Bob', 'Bob’s songs: the others got 1 of 4');
+  assert.deepEqual(bestOf([{ track: T('x', 'y'), owners: ['a'] }], (id) => id), [], 'no round played: nothing');
+  const solo = bestOf([R('Solo', 'a', [ok('a', 1000)])], (id) => names[id]);
+  assert.ok(!solo.some((h) => ['buzzer', 'hardest', 'library'].includes(h.key)), 'alone: no awards that need others');
+});
+
+await test('a right answer in 6.7 s is worth ×1.5', () => {
+  assert.equal(isSixSeven(6700), true);
+  assert.equal(isSixSeven(6660), true, 'shows as 6.7 s');
+  assert.equal(isSixSeven(6740), true);
+  assert.equal(isSixSeven(6600), false);
+  assert.equal(isSixSeven(6760), false);
+  assert.equal(isSixSeven(67000), false);
+  const room = new Room('SIX7', { emit: () => {}, spotifyFor: () => null, deezer: { ...DEEZER_NONE } });
+  room.join({ id: 'a', name: 'A', spotify: false }, 'a');
+  room.join({ id: 'b', name: 'B', spotify: false }, 'b');
+  room.join({ id: 'c', name: 'C', spotify: false }, 'c');
+  const choices = [{ id: 'r', correct: true }, { id: 'w', correct: false }];
+  const startedAt = Date.now() - 6700;
+  room.state = 'playing';
+  room.game = { rounds: [{ choices, track: T('Song', 'Artist'), owners: ['a'] }], index: 0, phase: 'question', answers: new Map(), startedAt, deadline: startedAt + 15000 };
+  room.answer('a', 'r');
+  room.answer('b', 'w');
+  const a = room.game.answers.get('a');
+  const plain = Math.round(1000 - 500 * (a.ms / 15000));
+  assert.equal(a.sixSeven, true);
+  assert.equal(a.points, Math.round(plain * 1.5), `${a.ms} ms → ${a.points}`);
+  assert.equal(room.game.answers.get('b').points, 0, 'a wrong answer at 6.7 s still scores nothing');
+  room.destroy();
+});
+
 await test('a far-away player’s lag is taken off their answer time (up to 0.4 s)', async () => {
   const { room } = threePlayerRoom(false);
   await room.start('me');
@@ -943,19 +1050,27 @@ await test('♥ click again: the song comes back out of Liked Songs, and the gam
   const library = new Set([songs[0].spotifyId, songs[1].spotifyId, songs[2].spotifyId, songs[3].spotifyId, songs[4].spotifyId].slice(0, 1));
   const fake = {
     liked: async () => [],
-    playlistTracks: async () => songs,
+    playlistTracks: async () => [],
     likedAmong: async (ids) => new Set(ids.filter((x) => library.has(x))),
     saveTrack: async (x) => library.add(x),
     unsaveTrack: async (x) => library.delete(x),
   };
-  const room = new Room('LIK3', { emit: () => {}, spotifyFor: () => fake, deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n, romanizeTitle: async (t) => t });
+  // The songs come from a friend's playlist (songs from your own playlists get no ♥: see below).
+  const friend = { liked: async () => [], playlistTracks: async () => songs, likedAmong: async () => new Set() };
+  const room = new Room('LIK3', { emit: () => {}, spotifyFor: (pid) => (pid === 'friend' ? friend : fake), deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n, romanizeTitle: async (t) => t });
   room.join({ id: 'me', name: 'Me', spotify: true }, 'me');
+  room.join({ id: 'friend', name: 'Friend', spotify: true }, 'friend');
   room.setAudio('me', 'spotify');
-  room.setSources('me', { liked: false, playlists: [{ id: 'p', name: 'Mix', total: 5 }] });
+  room.setAudio('friend', 'spotify');
+  room.setSources('friend', { liked: false, playlists: [{ id: 'p', name: 'Mix', total: 5 }] });
   room.setSettings('me', { rounds: 5 });
   await room.start('me');
   room.state = 'final';
   const tracks = () => room.view('me').final.tracks;
+  assert.ok(tracks().every((t) => !t.inMyPlaylists.length), 'not in my playlists');
+  assert.ok(room.view('friend').final.tracks.every((t) => t.inMyPlaylists.includes('Mix')), 'the friend has them in “Mix”');
+  const no = await room.likeTrack('friend', 0, true);
+  assert.deepEqual([no.ok, no.error], [false, 'You already have it in one of your playlists.'], 'no ♥ for a song already in your playlists');
   const already = tracks().findIndex((t) => t.inMyLiked);
   assert.ok(already >= 0, 'a song already in Liked Songs shows as saved');
   const other = tracks().findIndex((t) => !t.inMyLiked);
@@ -1679,6 +1794,30 @@ await test('a remembered player opens the link and is logged in; “Log out” f
     server4.kill();
     fs.rmSync(file, { force: true });
   }
+});
+
+await test('players who join during a game count in the next game’s split', async () => {
+  const withClips = (owner, n) => lib(owner, n).map((t, i) => ({ ...t, spotifyId: `${owner}${String(i).padStart(21, '0')}`.slice(0, 22), deezerId: 1, preview: 'https://clip' }));
+  const libs = { h: withClips('h', 40), late: withClips('l', 40) };
+  const spotifyFor = (pid) => ({ liked: async () => libs[pid] || [], playlistTracks: async () => [], likedAmong: async () => new Set() });
+  const deezer = { ...DEEZER_NONE, tracks: async () => withClips('d', 40) };
+  const room = new Room('LATE', { emit: () => {}, spotifyFor, deezer, toEnglish: async (n) => n, romanizeTitle: async (t) => t });
+  room.join({ id: 'h', name: 'Host', spotify: true }, 'h');
+  room.setSources('h', { liked: true, likedTotal: 40, playlists: [] });
+  room.setSettings('h', { rounds: 9 });
+  await room.start('h');
+  assert.equal(room.state, 'playing', room.notice || '');
+  // Two friends arrive mid-game: one picks Spotify songs, one has remembered Deezer music.
+  room.join({ id: 'late', name: 'Late', spotify: true }, 'late');
+  room.setSources('late', { liked: true, likedTotal: 40, playlists: [] });
+  room.join({ id: 'dz', name: 'Deez', spotify: false }, 'dz');
+  await room.restoreDeezer('dz', { picks: [{ id: 'P1', kind: 'playlist', name: 'Mine', total: 40 }] });
+  room.backToLobby('h');
+  assert.ok(room.estimate(room.players.get('late')) > 0 && room.estimate(room.players.get('dz')) > 0, 'their music is there in the lobby');
+  await room.start('h');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.deepEqual(room.game.mix.map((m) => [m.name, m.rounds]).sort(), [['Deez', 3], ['Host', 3], ['Late', 3]], '3 rounds each');
+  room.destroy();
 });
 
 await test('Deezer music comes back as the player left it', async () => {

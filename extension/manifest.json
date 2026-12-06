@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "Earworm: full songs with Deezer",
+  "version": "1.0.0",
+  "description": "Plays Earworm's songs in full in your own deezer.com tab, in sync with the other players.",
+  "background": { "service_worker": "background.js" },
+  "host_permissions": ["https://www.deezer.com/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://*.trycloudflare.com/*", "https://*.onrender.com/*", "http://127.0.0.1/*", "http://localhost/*"],
+      "js": ["game.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://www.deezer.com/*"],
+      "js": ["deezer-bridge.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://www.deezer.com/*"],
+      "js": ["deezer-page.js"],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    }
+  ]
+}

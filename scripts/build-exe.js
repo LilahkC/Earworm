@@ -10,7 +10,8 @@ import { build } from 'esbuild';
 import { inject } from 'postject';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const dist = path.join(root, 'dist');
+// EARWORM_DIST: build somewhere else (e.g. while dist/Earworm.exe is running and can't be replaced).
+const dist = process.env.EARWORM_DIST ? path.resolve(process.env.EARWORM_DIST) : path.join(root, 'dist');
 const isWin = process.platform === 'win32';
 const exe = path.join(dist, isWin ? 'Earworm.exe' : 'earworm');
 const step = (s) => console.log(`• ${s}`);

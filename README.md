@@ -73,9 +73,19 @@ Players log in to Spotify once; after that, opening the host's link logs them in
 | Player | Hears |
 | --- | --- |
 | Spotify Premium, computer browser | the full song |
+| Deezer account + the Earworm extension, computer browser | the full song, in their deezer.com tab |
 | Phone, no Premium, Deezer, copy-paste | a 30-second clip |
 
 If anyone in the room hears clips, everyone does: a clip is its own part of the song, so it's the only way the whole room hears the same thing at the same time.
+
+### Full songs with Deezer
+
+Deezer doesn't let other sites play its songs (only 30-second clips) and no longer registers new apps, so the `extension/` folder is a small browser extension (Chrome, Edge, Brave) that plays each round in the player's own deezer.com tab, logged in to their own account:
+
+- During the countdown it loads the song at the round's point, muted then paused; at the start time the game page starts it, then checks the position and corrects it, like Spotify.
+- It uses Deezer's own web player (`window.dzPlayer`), which isn't a public API: a Deezer update can break it. When a round doesn't start, that player hears the clip instead.
+- While a game runs, the Deezer tab's title is hidden (it would show the song).
+- Install: download `Earworm-Deezer.zip` from the release, unzip it, open `chrome://extensions`, turn on Developer mode, "Load unpacked". Then "Turn on" in the Deezer box of the game.
 
 ## Develop
 
@@ -97,6 +107,7 @@ npm start         # server only, http://127.0.0.1:3000
 | `lib/names.js` | Japanese artist names in English (MusicBrainz, kana romanization) |
 | `public/` | The game page (vanilla JS), visual effects, Spotify web player |
 | `docs/` | GitHub Pages: the fixed Spotify login relay (`docs/callback/`) and the "log in once" page (`docs/remember/`) |
+| `extension/` | Browser extension: full songs for Deezer players, in their own deezer.com tab |
 | `scripts/launch.js` | One-click host: dependencies, tunnel, server, browser (also the exe's entry point) |
 | `scripts/build-exe.js` | Builds `dist/Earworm.exe` (Node single executable with the game embedded) |
 | `lib/paths.js` | Where game files and settings live (project folder, or `%LOCALAPPDATA%\Earworm` for the exe) |

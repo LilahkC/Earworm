@@ -98,6 +98,11 @@ function saveButton(t, index, small = false) {
     return `<a class="btn btn-small btn-ghost save-btn" target="_blank" rel="noopener" href="${spotifyLink(t)}" title="Open it in Spotify to like it there">Open in Spotify ↗</a>`;
   }
   const saved = isSaved(t);
+  // Already in one of your playlists (and not in Liked Songs): you have it, no ♥.
+  if (!saved && t.inMyPlaylists?.length) {
+    const where = t.inMyPlaylists.join(', ');
+    return `<span class="have-it ${small ? 'mini' : ''}" title="${esc(`In your playlist${t.inMyPlaylists.length > 1 ? 's' : ''}: ${where}`)}">${small ? '✓' : `✓ In “${esc(t.inMyPlaylists[0])}”${t.inMyPlaylists.length > 1 ? ` +${t.inMyPlaylists.length - 1}` : ''}`}</span>`;
+  }
   const busy = S.saving.has(savedKey(t));
   const label = saved ? `In your Liked Songs. Click to remove “${t.title}”` : `Save “${t.title}” to your Spotify Liked Songs`;
   return `<button class="btn btn-small save-btn ${saved ? 'saved' : ''} ${small ? 'mini' : ''}" data-action="like" data-index="${index}"
@@ -115,6 +120,7 @@ function firstLine(players, results) {
   return `<div class="first-line">
     <span class="first-chip ${right ? 'ok' : 'no'}">⚡ First: <b>${esc(first.name)}</b> ${secs(first.answerMs)} ${right ? '✓' : '✗'}</span>
     ${!right && fastestRight ? `<span class="first-chip ok">Fastest right answer: <b>${esc(fastestRight.name)}</b> ${secs(fastestRight.answerMs)}</span>` : ''}
+    ${order.filter((p) => results[p.id]?.sixSeven).map((p) => `<span class="first-chip six-seven">6.7 s! <b>${esc(p.name)}</b> ×1.5</span>`).join('')}
   </div>`;
 }
 
@@ -328,6 +334,7 @@ function viewLobby() {
                   ${p.id === r.you ? '<span class="badge you">You</span>' : ''}
                   ${p.audio === 'spotify'
                     ? '<span class="badge spotify" title="Plays full songs through Spotify">Full songs</span>'
+                    : p.audio === 'deezer' ? '<span class="badge deezer" title="Plays full songs in their Deezer tab">Full songs · Deezer</span>'
                     : p.spotify ? '<span class="badge" title="Hears 30-second clips">Clips</span>' : ''}
                 </div>
                 <div class="src">${p.connected ? esc(sourceSummary(p)) : 'Reconnecting…'}</div>
@@ -408,7 +415,33 @@ function viewDeezer(me) {
     ${(d?.available?.length || extra.length) ? `<div class="source-list">${[...(d?.available || []), ...extra].map(row).join('')}</div>` : ''}
     ${!d?.profile && extra.length ? `<button class="btn btn-small btn-ghost" data-action="deezer-clear" style="margin-top:8px">Remove all Deezer lists</button>` : ''}
     ${S.me?.remembering && (d?.profile || extra.length) ? '<p class="small muted" style="margin:8px 0 0">Saved for next time: on this host’s next games, your Deezer music is back by itself. “Remove” forgets it.</p>' : ''}
+    ${SP.ready ? '' : deezerFullSongs()}
   </section>`;
+}
+
+/** Full songs through the player's own Deezer account (the Earworm extension). */
+function deezerFullSongs() {
+  const box = (body) => `<div class="dz-full">${body}</div>`;
+  if (IS_MOBILE) return '';
+  if (!DZ.ext) {
+    return box(`<b>🎧 Full songs with your Deezer account</b>
+      <p class="small muted">Deezer only lets other sites play 30-second clips. With the Earworm extension, the songs play in full in your own deezer.com tab, in sync with everyone.</p>
+      <ol class="small muted">
+        <li><a href="${DEEZER_EXTENSION}" target="_blank" rel="noopener">Download the extension</a> and unzip it.</li>
+        <li>In Chrome, Edge or Brave, open <code>chrome://extensions</code> (<code>edge://</code>, <code>brave://</code>), turn on <b>Developer mode</b>, click <b>Load unpacked</b> and pick the unzipped folder.</li>
+        <li>Reload this page.</li>
+      </ol>`);
+  }
+  const stop = '<button class="btn btn-small btn-ghost" data-action="deezer-full-off">Stop</button>';
+  const retry = '<button class="btn btn-small" data-action="deezer-full-on">Try again</button>';
+  if (DZ.status === 'ready') {
+    return box(`<div class="row"><b class="spacer" style="color:var(--deezer)">🎧 Full songs play in your Deezer tab.</b>${stop}</div>
+      <p class="small muted">Keep the deezer.com tab open, and don’t peek: it shows the song.</p>`);
+  }
+  if (DZ.status === 'connecting') return box('<p class="small muted">Connecting to Deezer… (a deezer.com tab opens, pinned, if none is open)</p>');
+  if (DZ.status === 'limited' || DZ.status === 'error') return box(`<div class="row"><span class="small spacer">${esc(DZ.error)}</span>${retry}${stop}</div>`);
+  return box(`<div class="row"><span class="small spacer"><b>🎧 Full songs with your Deezer account</b><br><span class="muted">Plays the songs in your deezer.com tab (you need to be logged in there).</span></span>
+    <button class="btn btn-small" data-action="deezer-full-on">Turn on</button></div>`);
 }
 
 function viewMyMusic(me) {
@@ -523,9 +556,11 @@ function viewBlend(r, host, hostName) {
   const tog = (key, label) => `<button ${dis} id="set-${key}" class="toggle ${r.settings[key] ? 'on' : ''}" role="switch" aria-label="${label}" aria-checked="${r.settings[key]}" data-action="setting" data-key="${key}" data-value="${!r.settings[key]}"></button>`;
 
   const here = r.players.filter((p) => p.connected);
-  const onClips = here.filter((p) => p.audio !== 'spotify');
+  const onClips = here.filter((p) => p.audio !== 'spotify' && p.audio !== 'deezer');
   const audioNote = !onClips.length
-    ? '🎧 Everyone plays full songs through Spotify, so any song in the mix can come up.'
+    ? (here.some((p) => p.audio === 'deezer')
+      ? '🎧 Everyone plays full songs (Spotify or Deezer), in sync.'
+      : '🎧 Everyone plays full songs through Spotify, so any song in the mix can come up.')
     : onClips.length === here.length
       ? 'Everyone hears 30-second clips, so only songs that have a clip are used.'
       : `${onClips.map((p) => p.name).join(', ')} will hear 30-second clips, so everyone hears the same clip, in sync. Only songs that have a clip are used.`;
@@ -651,7 +686,7 @@ function viewGame(fresh) {
 
   const pop = reveal
     ? myResult?.correct
-      ? `<div class="points-pop good ${fresh ? 'rise' : ''}" ${fresh ? `data-count-from="0" data-count-to="${myResult.points}"` : ''}>+${fresh ? 0 : fmt(myResult.points)}</div>`
+      ? `<div class="points-pop good ${fresh ? 'rise' : ''}">+<span ${fresh ? `data-count-from="0" data-count-to="${myResult.points}"` : ''}>${fresh ? 0 : fmt(myResult.points)}</span>${myResult.sixSeven ? '<small class="six-seven-tag">6.7 s · ×1.5</small>' : ''}</div>`
       : `<div class="points-pop bad ${fresh ? 'rise' : ''}">${mine ? 'Not this time' : 'Too slow!'}</div>`
     : '';
 
@@ -697,6 +732,24 @@ function viewGame(fresh) {
   </div>`;
 }
 
+/** The game's highlights, under the podium. */
+function bestOfView(list, fresh) {
+  if (!list?.length) return '';
+  const names = (who) => who.map((p) => `<b style="color:${colorOf(p.id)}">${esc(p.name)}</b>`).join(' & ');
+  return `<section class="best-of">
+    <h2 class="h3">Best of the game</h2>
+    <ul>${list.map((h, i) => `
+      <li class="award ${fresh ? 'enter' : ''}" style="animation-delay:${fresh ? 400 + i * 90 : 0}ms">
+        ${h.image ? `<img class="award-cover" src="${esc(h.image)}" alt="" loading="lazy">` : `<span class="award-icon" aria-hidden="true">${h.icon}</span>`}
+        <span class="award-text">
+          <span class="award-title">${h.image ? `${h.icon} ` : ''}${esc(h.title)}</span>
+          ${h.who.length ? `<span class="award-who">${names(h.who)}</span>` : ''}
+          <span class="award-detail">${esc(h.detail)}</span>
+        </span>
+      </li>`).join('')}</ul>
+  </section>`;
+}
+
 function viewFinal(fresh) {
   const r = S.room;
   const sorted = [...r.players].sort((a, b) => b.score - a.score);
@@ -717,6 +770,7 @@ function viewFinal(fresh) {
     </div>
   </div>
   <div class="podium">${place(p2, 2)}${place(p1, 1)}${place(p3, 3)}</div>
+  ${bestOfView(r.final.bestOf, fresh)}
   ${mixNotice(r)}
   <div class="final-grid">
     <section class="card glass"><h2 class="h3">Final standings</h2>${ranking(r.players)}</section>
@@ -866,7 +920,7 @@ function announceChanges(prev, st) {
       const me = st.players.find((p) => p.id === st.you);
       const first = byAnswerOrder(st.players)[0];
       const firstText = first ? ` ${first.id === st.you ? 'You were' : `${first.name} was`} first to answer.` : '';
-      announce(`${res?.correct ? `Correct, plus ${res.points} points.` : res ? 'Wrong.' : 'Time’s up.'} It was ${c.title} by ${c.artist}.${firstText} You have ${me?.score ?? 0} points.`);
+      announce(`${res?.correct ? `Correct, plus ${res.points} points${res.sixSeven ? ' (6.7 seconds: times 1.5)' : ''}.` : res ? 'Wrong.' : 'Time’s up.'} It was ${c.title} by ${c.artist}.${firstText} You have ${me?.score ?? 0} points.`);
     }
   }
   if (st.state === 'final' && prev?.state !== 'final') {
@@ -1049,7 +1103,7 @@ function spSetStatus(status, error = null) {
 }
 
 function reportAudio() {
-  if (S.room) socket.emit('audio:mode', { mode: SP.ready ? 'spotify' : 'clips' });
+  if (S.room) socket.emit('audio:mode', { mode: SP.ready ? 'spotify' : DZ.ready ? 'deezer' : 'clips' });
 }
 
 /** Browsers only let the Spotify player make sound after a click that came after it loaded. */
@@ -1168,6 +1222,166 @@ async function spCheck(g, key, start, sentAt, round) {
   }
 }
 
+// ---- Deezer full songs: the Earworm extension plays them in the player's own deezer.com tab ----
+// Deezer doesn't let other sites play its songs, so the extension drives the player's open
+// deezer.com tab (their own account): during the countdown it loads the song at the round's
+// point, paused; it starts at the announced time, then it's checked and corrected like Spotify.
+
+const DZ = { ext: document.documentElement.dataset.earwormDeezer || null, status: 'off', error: null, ready: false, lag: 250 };
+const DEEZER_EXTENSION = 'https://github.com/LilahkC/Earworm/releases/latest/download/Earworm-Deezer.zip';
+let dzKey = null; // round whose Deezer playback has started
+let dzPreparedKey = null;
+let dzFailedKey = null; // round Deezer couldn't play: the clip plays instead
+let dzLoad = null;
+let dzTimer = null;
+let dzCheckTimer = null;
+let extSeq = 0;
+const extWaiting = new Map();
+
+window.addEventListener('message', (e) => {
+  if (e.source !== window || !e.data?.earworm) return;
+  if (e.data.earworm === 'ext-hello') {
+    DZ.ext = e.data.version || '1';
+    if (S.me) dzAutoConnect(); // otherwise init does it
+  } else if (e.data.earworm === 'ext-reply') {
+    extWaiting.get(e.data.id)?.(e.data.result);
+    extWaiting.delete(e.data.id);
+  }
+});
+
+/** Once per page: turn full Deezer songs back on if this browser had them on. */
+let dzAuto = false;
+function dzAutoConnect() {
+  if (dzAuto || !DZ.ext) return;
+  dzAuto = true;
+  if (store.get('deezer-full', false)) connectDeezer();
+  else render();
+}
+
+/** One command to the extension (and through it, to the Deezer tab). Never throws. */
+function ext(cmd, args = {}, timeout = 15000) {
+  if (!DZ.ext) return Promise.resolve({ ok: false, error: 'no-extension' });
+  return new Promise((resolve) => {
+    const id = ++extSeq;
+    const timer = setTimeout(() => {
+      extWaiting.delete(id);
+      resolve({ ok: false, error: 'timeout' });
+    }, timeout);
+    extWaiting.set(id, (r) => {
+      clearTimeout(timer);
+      resolve(r || { ok: false, error: 'no-answer' });
+    });
+    window.postMessage({ earworm: 'ext-call', id, cmd, args }, location.origin);
+  });
+}
+
+function dzSetStatus(status, error = null) {
+  DZ.status = status;
+  DZ.error = error;
+  DZ.ready = status === 'ready';
+  reportAudio();
+  render();
+}
+
+const DZ_LOGIN = 'Log in to Deezer in the deezer.com tab (it only plays 30-second previews to visitors), then click “Try again”.';
+
+async function connectDeezer() {
+  store.set('deezer-full', true);
+  dzSetStatus('connecting');
+  const r = await ext('connect', {}, 45000);
+  if (DZ.status !== 'connecting') return; // turned off meanwhile
+  if (r.error === 'no-player') dzSetStatus('limited', 'No Deezer player in the deezer.com tab: log in to Deezer there, then click “Try again”.');
+  else if (!r.ok) dzSetStatus('error', 'Couldn’t reach the deezer.com tab. Reload it, then click “Try again”.');
+  else if (r.limited) dzSetStatus('limited', DZ_LOGIN);
+  else dzSetStatus('ready');
+}
+
+function disconnectDeezer() {
+  store.set('deezer-full', false);
+  if (dzKey !== null || dzPreparedKey !== null) ext('stop');
+  dzKey = dzPreparedKey = null;
+  dzSetStatus('off');
+}
+
+/** During the countdown: the song is loaded at the round's point, and a timer starts it. */
+function dzPrepare(g, key) {
+  if (dzPreparedKey === key) return;
+  dzPreparedKey = key;
+  dzLoad = ext('load', { id: g.deezerId, positionMs: g.positionMs }, 12000).then((r) => {
+    if (r.ok && r.limited) dzSetStatus('limited', DZ_LOGIN);
+    if (!r.ok || r.limited) {
+      throw new Error(r.error === 'blocked'
+        ? 'the browser blocked the Deezer tab’s sound (click once in that tab)'
+        : r.limited ? 'not logged in to Deezer' : r.error || 'it didn’t load');
+    }
+    return r;
+  });
+  dzLoad.catch((e) => dzFallback(key, e.message));
+  clearTimeout(dzTimer);
+  dzTimer = setTimeout(() => startDeezer(key), Math.max(0, g.deadline - now() - DZ.lag));
+}
+
+/** Sent DZ.lag before the start (resuming takes about that long), then checked. */
+async function startDeezer(key) {
+  const g = S.room?.state === 'playing' ? S.room.game : null;
+  if (!g || String(g.index) !== key || dzKey === key || dzFailedKey === key) return;
+  dzKey = key;
+  try {
+    await dzLoad;
+  } catch {
+    return; // dzFallback took over
+  }
+  if (dzKey !== key) return;
+  const start = roundStart(g);
+  if (now() > start - DZ.lag + 300) {
+    // Loading took longer than the countdown: jump to where everyone else is.
+    await ext('seek', { positionMs: g.positionMs + (now() - start) + DZ.lag });
+  }
+  const sentAt = now();
+  ext('play');
+  clearTimeout(dzCheckTimer);
+  dzCheckTimer = setTimeout(() => dzCheck(g, key, start, sentAt, 0), Math.max(1200, start + 1200 - now()));
+}
+
+/** Is the song really playing, and at the right point? Silent → the clip; off → seek. */
+async function dzCheck(g, key, start, sentAt, round) {
+  if (dzKey !== key) return;
+  const st = await ext('position', {}, 3000);
+  if (dzKey !== key) return;
+  if (!st.ok || st.songId !== String(g.deezerId) || !st.playing) {
+    if (round < 1) {
+      dzCheckTimer = setTimeout(() => dzCheck(g, key, start, sentAt, round + 1), 900);
+      return;
+    }
+    dzFallback(key, 'the song didn’t start (an ad, or the tab was busy)');
+    return;
+  }
+  // The tab reported its position at st.at (this computer's clock): where should it have been?
+  const want = g.positionMs + (st.at + S.offset - start);
+  const off = st.positionMs - want; // > 0: ahead, < 0: behind
+  if (round === 0 && sentAt < start) DZ.lag = Math.min(1500, Math.max(60, DZ.lag * 0.5 + (DZ.lag - off) * 0.5));
+  if (Math.abs(off) > 200 && round < 3) {
+    ext('seek', { positionMs: g.positionMs + (now() - start) + 30 }); // +30: the message's trip
+    dzCheckTimer = setTimeout(() => dzCheck(g, key, start, sentAt, round + 1), 1500);
+  }
+}
+
+/** Deezer couldn't play this round: the clip takes over. */
+function dzFallback(key, why) {
+  console.warn(`Deezer: ${why}`);
+  clearTimeout(dzCheckTimer);
+  clearTimeout(dzTimer);
+  if (dzKey === key) ext('stop');
+  dzKey = null;
+  dzFailedKey = key;
+  const cur = S.room?.state === 'playing' ? S.room.game : null;
+  if (cur && String(cur.index) === key && cur.phase !== 'reveal') {
+    if (cur.phase === 'countdown') prepareClip(cur, key);
+    else if (cur.audio) playClip(cur, key);
+    else toast('Deezer couldn’t play this song.');
+  }
+}
+
 // ---- clips: loaded and positioned during the countdown, started at the announced time ----
 
 /** During the countdown: load the clip, jump to the round's point now (not at the start), and set a timer. */
@@ -1239,16 +1453,20 @@ function syncAudio() {
   if (!g) {
     audio.pause();
     if (spKey !== null) spPause();
-    for (const t of [spTimer, spCheckTimer, clipTimer, checkTimer]) clearTimeout(t);
+    if (dzKey !== null || dzPreparedKey !== null) ext('stop');
+    for (const t of [spTimer, spCheckTimer, clipTimer, checkTimer, dzTimer, dzCheckTimer]) clearTimeout(t);
     playingKey = null;
     preparedKey = null;
     spKey = null;
+    dzKey = null;
+    dzPreparedKey = null;
     hideSoundPrompt();
     return;
   }
   const key = `${g.index}`;
   // While Spotify has paused the app, full songs can't be started: play the clip.
   const viaSpotify = SP.ready && !!g.spotifyUri && !(r.spotifyPausedUntil > now()) && spFailedKey !== key;
+  const viaDeezer = !viaSpotify && DZ.ready && !!g.deezerId && dzFailedKey !== key;
   if (g.phase === 'countdown') {
     if (playingKey !== null && playingKey !== key) { audio.pause(); playingKey = null; }
     if (spKey !== null && spKey !== key) { spPause(); spKey = null; clearTimeout(spCheckTimer); }
@@ -1257,11 +1475,15 @@ function syncAudio() {
       clearTimeout(spTimer);
       spTimer = setTimeout(() => startSpotify(g, key), Math.max(0, g.deadline - now() - SP.lag));
       if (g.audio) load(preload, g.audio); // the clip is ready in case Spotify stays silent
+    } else if (viaDeezer) {
+      if (dzKey !== null && dzKey !== key) { dzKey = null; clearTimeout(dzCheckTimer); }
+      dzPrepare(g, key);
     } else {
       prepareClip(g, key);
     }
   } else if (g.phase === 'question') {
     if (viaSpotify) startSpotify(g, key);
+    else if (viaDeezer) dzPrepare(g, key); // joined during the round: load and start now
     else playClip(g, key);
   } else if (g.phase === 'reveal') {
     if (g.nextAudio) load(preload, g.nextAudio);
@@ -1443,6 +1665,8 @@ const actions = {
   },
   'deezer-toggle'(e, el) { e.preventDefault(); socket.emit('deezer:toggle', { id: el.dataset.id }); },
   'deezer-clear'() { socket.emit('deezer:clear'); },
+  'deezer-full-on'() { connectDeezer(); },
+  'deezer-full-off'() { disconnectDeezer(); },
   'skip-setup'() { S.skipSetup = true; render(); },
   'show-setup'() { S.skipSetup = false; render(); },
   'reload-library'() { loadLibrary(); },
@@ -1705,6 +1929,7 @@ async function resumeRememberedLogin() {
 
   socket.connect();
   initSpotifyPlayer();
+  dzAutoConnect();
   const m = location.pathname.match(/^\/r\/([A-Za-z]{4})\/?$/);
   if (m) {
     const code = m[1].toUpperCase();
