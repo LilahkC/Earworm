@@ -1098,6 +1098,37 @@ await test('a player’s songs from files: added once, in the game with their ow
   room.destroy();
 });
 
+await test('No repeats: a player whose songs were all played hands their rounds to the others (files, small lists)', async () => {
+  const big = Array.from({ length: 300 }, (_, i) => T(`Big song ${i}`, `Big artist ${i}`, { spotifyId: `big${i}`.padEnd(22, 'x') }));
+  const room = new Room('NORE', { emit: () => {}, spotifyFor: () => ({ playlistTracks: async () => big, searchTrack: async () => null }), deezer: { ...DEEZER_NONE } });
+  room.join({ id: 'h', name: 'Host', spotify: true }, 'h');
+  room.join({ id: 'g', name: 'Filer', spotify: true }, 'g');
+  room.setAudio('h', 'spotify');
+  room.setAudio('g', 'spotify');
+  room.setSources('h', { liked: false, playlists: [{ id: 'p', name: 'P', total: 300 }] });
+  room.addLocal('g', Array.from({ length: 12 }, (_, i) => ({ clip: String(i % 10).repeat(32), cover: null, title: `File song ${i}`, artist: `File band ${i}` })));
+  room.setSettings('h', { rounds: 10 });
+  const heard = [];
+  const counts = [];
+  for (let game = 0; game < 4; game++) {
+    await room.start('h');
+    assert.equal(room.state, 'playing', room.notice || '');
+    assert.equal(room.game.rounds.length, 10, 'the game stays full length');
+    const files = room.game.rounds.filter((r) => r.track.local).map((r) => r.track.title);
+    counts.push(files.length);
+    heard.push(...files);
+    if (game === 3) assert.ok(room.game.warnings.some((w) => /All of Filer’s songs were played already/.test(w)), room.game.warnings.join(' | '));
+    room.state = 'lobby';
+  }
+  assert.deepEqual(counts, [5, 5, 2, 0], 'their 12 songs, then their rounds go to the host');
+  assert.equal(new Set(heard).size, heard.length, 'no song from files twice');
+  // With No repeats off, they're back in every game.
+  room.setSettings('h', { noRepeats: false });
+  await room.start('h');
+  assert.equal(room.game.rounds.filter((r) => r.track.local).length, 5);
+  room.destroy();
+});
+
 await test('songs a player leaves out never come up from their music; remembered; put back', async () => {
   const room = new Room('OUT1', { emit: () => {}, spotifyFor: () => null, deezer: { ...DEEZER_NONE } });
   room.join({ id: 'g', name: 'G', spotify: false }, 'g');
