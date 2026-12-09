@@ -1,6 +1,7 @@
 /* global io */
 // Earworm client: renders whatever `room:state` the server sends, plus the home screen.
 import { Turntable, Ambient, PALETTE, confetti, countUp, coverColor, coverWall, flip } from './fx.js';
+import { ACCEPT as LOCAL_ACCEPT, isSongFile, prepareSong } from './localfiles.js';
 
 const $app = document.getElementById('app');
 const $toast = document.getElementById('toast');
@@ -8,6 +9,7 @@ const $soundPrompt = document.getElementById('sound-prompt');
 const socket = io({ autoConnect: false });
 
 const S = {
+  openLists: new Set(), // players whose list names are shown in the lobby
   me: null, // { playerId, name, spotify, spotifyConfigured }
   room: null, // latest room:state
   library: null, // { likedTotal, playlists }
@@ -110,20 +112,6 @@ function saveButton(t, index, small = false) {
     ${busy ? '…' : saved ? (small ? '♥' : '♥ Saved') : small ? '♡' : '♡ Save to Liked'}</button>`;
 }
 
-/** At the reveal: who clicked first (right or wrong), and the fastest right answer if that's someone else. */
-function firstLine(players, results) {
-  const order = byAnswerOrder(players);
-  if (!order.length) return '<div class="first-line small muted">Nobody answered this one.</div>';
-  const first = order[0];
-  const right = results[first.id]?.correct;
-  const fastestRight = order.find((p) => results[p.id]?.correct);
-  return `<div class="first-line">
-    <span class="first-chip ${right ? 'ok' : 'no'}">⚡ First: <b>${esc(first.name)}</b> ${secs(first.answerMs)} ${right ? '✓' : '✗'}</span>
-    ${!right && fastestRight ? `<span class="first-chip ok">Fastest right answer: <b>${esc(fastestRight.name)}</b> ${secs(fastestRight.answerMs)}</span>` : ''}
-    ${order.filter((p) => results[p.id]?.sixSeven).map((p) => `<span class="first-chip six-seven">6.7 s! <b>${esc(p.name)}</b> ×1.5</span>`).join('')}
-  </div>`;
-}
-
 const ordinal = (n) => (n === 1 ? '1st' : n === 2 ? '2nd' : n === 3 ? '3rd' : `${n}th`);
 const secs = (ms) => `${(Math.max(0, ms || 0) / 1000).toFixed(1)} s`;
 /** Players who answered this song, in the order they clicked. */
@@ -141,6 +129,11 @@ const logo = () => `<a class="logo" href="/" data-action="home"><span class="log
 
 function sourceSummary(p) {
   const own = [];
+  const left = p.excludedCount ? ` · ${plural(p.excludedCount, 'song')} left out` : '';
+  return sourceSummaryBase(p, own) + left;
+}
+function sourceSummaryBase(p, own) {
+  if (p.local?.count) own.push(plural(p.local.count, 'song') + ' from files');
   if (p.pasted?.count) own.push(plural(p.pasted.count, 'pasted song'));
   if (p.deezer?.picks?.length) own.push(`${plural(p.deezer.picks.length, 'Deezer list')}`);
   if (!p.spotify) return own.length ? `Guest · ${own.join(' + ')} · ~${fmt(p.estimate)} songs` : 'Guest · no songs added yet';
@@ -162,27 +155,38 @@ function homeCard() {
   return viewPlay();
 }
 
+/** Join a room or create one: two tabs, so each button has its own clear field. */
+function joinCreate(guest) {
+  const tab = S.homeTab || (S.me?.host ? 'create' : 'join');
+  const as = guest ? ' as a guest' : '';
+  return `<div class="tabs tabs-wide" role="tablist" aria-label="Join or create">
+      <button role="tab" aria-selected="${tab === 'join'}" class="${tab === 'join' ? 'on' : ''}" data-action="home-tab" data-tab="join">Join a room</button>
+      <button role="tab" aria-selected="${tab === 'create'}" class="${tab === 'create' ? 'on' : ''}" data-action="home-tab" data-tab="create">Create a room</button>
+    </div>
+    ${tab === 'join'
+      ? `<div class="join-row">
+          <input class="input input-code" id="code" maxlength="4" placeholder="CODE" autocomplete="off" spellcheck="false" aria-label="Room code">
+          <button class="btn btn-primary" data-action="join">Join${as}</button>
+        </div>`
+      : `<button class="btn btn-primary btn-big" data-action="create">Create a room${as}</button>`}`;
+}
+
 /** Spotify login gate: the first time. After that, the host remembers you (until you log out). */
 function viewLogin() {
   const code = S.pendingCode;
   return `<section class="card join-card glass">
-    <div class="tt-slot tt-home" data-turntable></div>
-    <div style="text-align:center">
-      <h2 style="font-size:1.6rem">${code ? `Join room ${esc(code)}` : 'Let’s play'}</h2>
-      <p class="muted small" style="margin:8px 0 0">Log in with Spotify to bring your playlists and liked songs. Log in once: next time, the host’s link logs you in by itself. “Log out” makes the host forget you.</p>
+    <h2 class="join-title">${code ? `Join room ${esc(code)}` : 'Let’s play'}</h2>
+    <div>
+      <a class="btn btn-spotify btn-big btn-block" href="${loginHref()}">${spotifyIcon()} Log in with Spotify</a>
+      <p class="muted small center" style="margin:8px 0 0">Brings your playlists and liked songs. Log in once: next time, the host’s link logs you in by itself.</p>
     </div>
-    <a class="btn btn-spotify btn-big" href="${loginHref()}">${spotifyIcon()} Log in with Spotify</a>
     ${S.joinError ? `<div class="notice">${esc(S.joinError)}</div>` : ''}
-    <div class="or">or play without Spotify</div>
-    <input class="input" id="name" maxlength="20" autocomplete="off" placeholder="Your name" aria-label="Your name" value="${esc(S.me?.name || '')}">
+    <div class="or">or play as a guest</div>
+    <input class="input" id="name" maxlength="20" autocomplete="nickname" placeholder="Your name" aria-label="Your name" value="${esc(S.me?.name || '')}">
     ${code
-      ? `<button class="btn" data-action="join" data-code="${esc(code)}">Join room ${esc(code)} as a guest</button>`
-      : `<div class="join-row">
-          <input class="input input-code" id="code" maxlength="4" placeholder="CODE" autocomplete="off" spellcheck="false" aria-label="Room code">
-          <button class="btn" data-action="join">Join</button>
-        </div>
-        <button class="btn btn-ghost btn-small" data-action="create">Create a room as a guest</button>`}
-    <p class="small muted" style="margin:0;text-align:center">Guests add music from Deezer, or by copy-paste from Spotify, once in the room.</p>
+      ? `<button class="btn btn-primary btn-big" data-action="join" data-code="${esc(code)}">Join room ${esc(code)} as a guest</button>`
+      : joinCreate(true)}
+    <p class="small muted center" style="margin:0">Guests add music from Deezer or by copy-paste, once in the room.</p>
   </section>`;
 }
 
@@ -217,7 +221,7 @@ function viewSetup() {
 
 function viewHome() {
   return `
-  <div class="topbar">${logo()}</div>
+  <header class="appbar">${logo()}</header>
   <div class="home">
     ${heroHtml()}
     ${homeCard()}
@@ -228,12 +232,11 @@ function heroHtml() {
   return `
     <section class="hero">
       <h1>Name that tune.<br><em class="shimmer" style="${phaseDelay(6000)}">Blend</em> your libraries.</h1>
-      <p>Everyone logs in with Spotify, picks playlists or liked songs, and the game mixes it all into one guess-the-song showdown. Hear the song, pick the title, faster answers score more.</p>
-      <ul>
-        <li><span class="dot" style="background:var(--lime)"></span><span><b>Live rooms</b> · <span class="muted">share a 4-letter code, everyone hears the same song at the same time.</span></span></li>
-        <li><span class="dot" style="background:var(--spotify)"></span><span><b>Spotify or Deezer</b> · <span class="muted">your playlists and liked songs become the quiz, full songs with Spotify Premium.</span></span></li>
-        <li><span class="dot" style="background:var(--coral)"></span><span><b>The blend</b> · <span class="muted">every player gets the same number of rounds, in random order.</span></span></li>
-      </ul>
+      <ol class="hero-steps">
+        <li><span class="step" aria-hidden="true">1</span>Everyone brings their music</li>
+        <li><span class="step" aria-hidden="true">2</span>Hear a song, pick the title</li>
+        <li><span class="step" aria-hidden="true">3</span>Faster answers score more</li>
+      </ol>
     </section>`;
 }
 
@@ -243,7 +246,7 @@ function viewPlay() {
   const code = S.pendingCode || '';
   return `
     <section class="card join-card glass">
-      <div class="tt-slot tt-home" data-turntable></div>
+      <h2 class="join-title">${code ? `Join room ${esc(code)}` : 'Let’s play'}</h2>
       <div>
         <label class="label" for="name">Your name</label>
         <input class="input" id="name" maxlength="20" autocomplete="nickname" placeholder="What should we call you?" value="${esc(name)}" style="margin-top:8px">
@@ -251,14 +254,7 @@ function viewPlay() {
       ${code ? `
         <button class="btn btn-primary btn-big" data-action="join" data-code="${esc(code)}">Join room ${esc(code)}</button>
         <button class="btn btn-ghost" data-action="forget-code">Create my own room instead</button>
-      ` : `
-        <button class="btn btn-primary btn-big" data-action="create">Create a room</button>
-        <div class="or">or join friends</div>
-        <div class="join-row">
-          <input class="input input-code" id="code" maxlength="4" placeholder="CODE" autocomplete="off" spellcheck="false" aria-label="Room code">
-          <button class="btn" data-action="join">Join</button>
-        </div>
-      `}
+      ` : joinCreate(false)}
       ${S.joinError ? `<div class="notice">${esc(S.joinError)}</div>` : ''}
       ${spotifyBox(me?.spotify, me?.spotifyConfigured)}
     </section>`;
@@ -304,128 +300,241 @@ function hostBanner() {
   </div>`;
 }
 
+/** The bar on top of every room screen: room code (copies the invite), how you hear the songs, volume, leave. */
+function appBar() {
+  const r = S.room;
+  if (!r) return `<header class="appbar">${logo()}</header>`;
+  const g = r.state === 'playing' ? r.game : null;
+  const full = g
+    ? (SP.ready && !!g.spotifyUri) || (DZ.ready && !!g.deezerId)
+    : SP.ready || DZ.ready;
+  const mode = full ? (DZ.ready && !SP.ready ? 'Full songs · Deezer' : 'Full songs') : 'Clips';
+  const modeTitle = full ? 'You hear the full songs' : 'You hear 30-second clips';
+  return `<header class="appbar">
+    ${logo()}
+    <button class="code-pill" data-action="copy-link" title="Copy the invite link" aria-label="Room ${esc(r.code.split('').join(' '))}. Copy the invite link">${esc(r.code)}<small>Copy link</small></button>
+    <span class="spacer"></span>
+    <span class="meta-pill ${full ? 'full' : 'clips'}" title="${modeTitle}">${mode}</span>
+    <label class="vol" title="Volume"><span aria-hidden="true">🔈</span><input type="range" id="volume" min="0" max="1" step="0.05" value="${volume}" aria-label="Volume"></label>
+    <button class="btn btn-small btn-ghost" data-action="leave">Leave</button>
+  </header>`;
+}
+
+/** The one main action of the screen, always at the bottom. */
+function actionBar(status, buttons) {
+  return `<div class="actionbar-space" aria-hidden="true"></div>
+  <div class="actionbar" role="region" aria-label="Next step">
+    <div class="actionbar-in">
+      <div class="actionbar-status">${status}</div>
+      <div class="actionbar-buttons">${buttons}</div>
+    </div>
+  </div>`;
+}
+
+const hasMusic = (p) => !!((p.spotify && (p.sources.liked || p.sources.playlists.length)) || p.local?.count || p.pasted?.count || p.deezer?.picks?.length);
+
+/** Everything a player added to the mix: Spotify Liked Songs and playlists, Deezer lists, pasted songs, files. */
+function listsOf(p) {
+  const out = [];
+  if (p.spotify && p.sources.liked) out.push({ name: 'Liked Songs', via: 'Spotify', cls: 'liked', icon: '♥', open: { source: 'spotify', id: 'liked' } });
+  for (const pl of p.spotify ? p.sources.playlists : []) out.push({ name: pl.name, via: 'Spotify', image: pl.image, n: pl.total, open: { source: 'spotify', id: pl.id } });
+  for (const x of p.deezer?.picks || []) out.push({ name: x.loved ? 'Loved tracks' : x.name, via: 'Deezer', image: x.loved ? null : x.image, cls: x.loved ? 'dz-loved' : '', icon: x.loved ? '♥' : '♫', n: x.total, open: { source: 'deezer', kind: x.kind || 'playlist', id: x.id } });
+  if (p.pasted?.count) out.push({ name: 'Pasted songs', via: 'Spotify', image: p.pasted.image, icon: '📋', n: p.pasted.count, open: p.pasted.status === 'ready' ? { source: 'pasted' } : null });
+  if (p.local?.count) out.push({ name: 'Songs from files', via: 'Files', image: p.local.image, icon: '📁', n: p.local.count });
+  return out;
+}
+
+/** A row of covers under each player; click it to see the lists' names. */
+function playerLists(p) {
+  const lists = listsOf(p);
+  if (!lists.length) return '';
+  const open = S.openLists.has(p.id);
+  const label = (x) => `${x.name} (${x.via}${x.n ? `, ${fmt(x.n)} songs` : ''})`;
+  const max = 7;
+  const covers = lists.slice(0, max).map((x) => `<span class="mini-cover ${x.cls || ''}" title="${esc(label(x))}">${x.image ? `<img src="${esc(x.image)}" alt="" loading="lazy">` : `<span aria-hidden="true">${x.icon || '♫'}</span>`}</span>`).join('');
+  return `<button type="button" class="list-strip" data-action="toggle-lists" data-id="${esc(p.id)}" aria-expanded="${open}"
+      aria-label="${esc(p.name)}’s music: ${esc(plural(lists.length, 'list'))}. ${open ? 'Hide' : 'Show'} the names">
+      ${covers}${lists.length > max ? `<span class="mini-cover more">+${lists.length - max}</span>` : ''}
+    </button>
+    ${open ? `<ul class="list-names">${lists.map((x) => {
+      const text = `<span class="t">${esc(x.name)}</span> <span class="muted">· ${esc(x.via)}${x.n ? ` · ${fmt(x.n)}` : ''}</span>`;
+      // Your own lists open (to leave songs out); others' don't: their songs would spoil the game.
+      return `<li>${p.id === S.room?.you && x.open ? `<button type="button" class="link-btn" ${listAttrs({ ...x.open, name: x.name, image: x.image })} title="See the songs, leave some out">${text} ›</button>` : text}</li>`;
+    }).join('')}</ul>` : ''}`;
+}
+
+const listAttrs = (x) => `data-action="open-list" data-source="${esc(x.source)}" data-id="${esc(x.id || '')}" data-kind="${esc(x.kind || '')}" data-name="${esc(x.name)}" data-image="${esc(x.image || '')}"`;
+/** "Songs": opens one of your lists to see its songs and leave some out. */
+const songsButton = (x) => `<button type="button" class="btn btn-small btn-ghost songs-btn" ${listAttrs(x)} aria-label="Songs in ${esc(x.name)}: leave some out" title="See the songs, leave some out">Songs</button>`;
+
+/** What each player is up to in the lobby. */
+function playerState(p, r) {
+  if (!p.connected) return '<span class="state away">Reconnecting…</span>';
+  if (p.id === r.hostId) return '<span class="state host">Host</span>';
+  if (p.ready) return '<span class="state ready">✓ Ready</span>';
+  if (!hasMusic(p)) return '<span class="state adding">Adding music</span>';
+  return '<span class="state">Not ready</span>';
+}
+
 function viewLobby() {
   const r = S.room;
   const me = myPlayer();
   const host = isHost();
   const hostName = r.players.find((p) => p.id === r.hostId)?.name || 'the host';
+  const here = r.players.filter((p) => p.connected);
+  const others = here.filter((p) => p.id !== r.hostId);
+  const readyCount = others.filter((p) => p.ready).length;
   return `
-  <div class="topbar">${logo()}<span class="spacer"></span><button class="btn btn-small btn-ghost" data-action="leave">Leave room</button></div>
+  ${appBar()}
   ${r.notice ? `<div class="notice" style="margin-bottom:16px">${esc(r.notice)}</div>` : ''}
   ${hostBanner()}
   ${pauseBanner(r)}
   <h1 class="sr-only">Room ${esc(r.code)}: lobby</h1>
   <div class="lobby">
-    <div class="lobby-side">
-      <section class="card code-card glass">
-        <div class="label">Room code</div>
-        <div class="code-tiles" aria-label="${esc(r.code.split('').join(' '))}">${[...r.code].map((ch, i) => `<span aria-hidden="true" style="${phaseDelay(2400, i * 0.18)}">${esc(ch)}</span>`).join('')}</div>
-        <button class="btn btn-small" data-action="copy-link">Copy invite link</button>
-      </section>
-      <section class="card glass">
-        <h2 class="h3">Players (${r.players.filter((p) => p.connected).length})</h2>
-        <ul class="player-list">
-          ${r.players.map((p) => `
-            <li class="player ${p.connected ? '' : 'offline'} ${isNew(`p${r.code}`, p.id) ? 'pop' : ''}" style="--pc:${colorOf(p.id)}">
-              ${avatar(p)}
-              <div class="meta">
-                <div class="name">${esc(p.name)}
-                  ${p.id === r.hostId ? '<span class="badge host">Host</span>' : ''}
-                  ${p.id === r.you ? '<span class="badge you">You</span>' : ''}
-                  ${p.connected && p.id !== r.hostId ? (p.ready ? '<span class="badge ready">✓ Ready</span>' : '<span class="badge not-ready">Not ready</span>') : ''}
-                  ${p.audio === 'spotify'
-                    ? '<span class="badge spotify" title="Plays full songs through Spotify">Full songs</span>'
-                    : p.audio === 'deezer' ? '<span class="badge deezer" title="Plays full songs in their Deezer tab">Full songs · Deezer</span>'
-                    : p.spotify ? '<span class="badge" title="Hears 30-second clips">Clips</span>' : ''}
-                </div>
-                <div class="src">${p.connected ? esc(sourceSummary(p)) : 'Reconnecting…'}</div>
-                ${p.known ? `<div class="src known" title="Songs of ${esc(p.name)}’s library read so far, to show who has each song">🔎 ${fmt(p.known)} songs of their library known</div>` : ''}
-              </div>
-              ${kickButton(p)}
-            </li>`).join('')}
-        </ul>
-      </section>
-    </div>
+    <aside class="card glass players-card">
+      <div class="row"><h2 class="h3">Players</h2><span class="spacer"></span>
+        <span class="small muted">${others.length ? `${readyCount} of ${others.length} ready` : 'Just you so far'}</span></div>
+      <ul class="player-list">
+        ${r.players.map((p) => `
+          <li class="player ${p.connected ? '' : 'offline'} ${isNew(`p${r.code}`, p.id) ? 'pop' : ''}" style="--pc:${colorOf(p.id)}">
+            ${avatar(p)}
+            <div class="meta">
+              <div class="name">${esc(p.name)}${p.id === r.you ? ' <span class="badge you">You</span>' : ''}</div>
+              <div class="src">${p.connected ? esc(sourceSummary(p)) : 'Reconnecting…'}${p.audio === 'spotify' || p.audio === 'deezer' ? ' · <span class="full-mark" title="Hears the full songs">full songs</span>' : ''}</div>
+              ${p.connected ? playerLists(p) : ''}
+              ${p.known ? `<div class="src known" title="Songs of ${esc(p.name)}’s library read so far, to show who has each song">🔎 ${fmt(p.known)} songs of their library known</div>` : ''}
+            </div>
+            ${playerState(p, r)}
+            ${kickButton(p)}
+          </li>`).join('')}
+      </ul>
+      <button class="btn btn-small invite-btn" data-action="copy-link">Copy invite link</button>
+    </aside>
     <div class="lobby-main">
-      ${viewBlend(r, host, hostName)}
-      ${me?.spotify ? viewMyMusic(me) + viewDeezer(me) : viewDeezer(me) + viewMyMusic(me) /* guests: Deezer is the easy way */}
+      ${musicCard(me)}
+      ${settingsCard(r, host)}
     </div>
-  </div>`;
+  </div>
+  ${lobbyActions(r, host, hostName, here)}`;
 }
 
-/** Players without a Spotify login add their songs by copy-paste from the Spotify app. */
-function viewPasteBox(me) {
-  if (!S.me?.spotifyConfigured) {
-    return `<section class="card stack glass">
-      <h2 class="h3">Your music</h2>
-      <p class="muted small" style="margin:6px 0 0">Spotify isn’t set up on this game yet, so it uses the Top Charts.</p>
-    </section>`;
+/** Host: "Start game", once everyone else said they're ready. Others: their own Ready button. */
+function lobbyActions(r, host, hostName, here) {
+  const waiting = here.filter((p) => p.id !== r.hostId && !p.ready);
+  if (host) {
+    const stillAdding = waiting.some((p) => !hasMusic(p));
+    const status = here.length < 2
+      ? 'Share the room code to invite friends. <span class="muted">Or play solo to warm up.</span>'
+      : waiting.length
+        ? `Waiting for ${waiting.map((p) => esc(p.name)).join(', ')}${stillAdding ? ' <span class="muted">· still adding music</span>' : ' <span class="muted">· not ready yet</span>'}`
+        : 'Everyone is ready!';
+    return actionBar(status, `<button class="btn btn-big ${waiting.length ? 'btn-wait' : 'btn-primary btn-glow'}" data-action="start" ${waiting.length ? 'aria-disabled="true"' : ''}>▶ Start game</button>`);
   }
-  const p = me?.pasted;
-  const status = !p ? '' : {
-    pending: 'Looking up your songs…',
-    loading: 'Looking up your songs…',
-    waiting: 'Looking up your songs…',
-    ready: `${plural(p.count, 'song')} in the blend`,
-    error: `Couldn’t look these songs up (${p.reason || 'unknown reason'}). Try pasting them again.`,
-  }[p.status];
-  return `<section class="card glass">
-    <div class="row"><h2 class="h3">Your music</h2><span class="spacer"></span><span class="small muted">${me ? esc(sourceSummary(me)) : ''}</span></div>
-    <p class="muted small" style="margin:6px 0 10px">Add your liked songs or any playlist by copy-paste:</p>
-    <ol class="steps">
-      <li>Open the <b>Spotify app on a computer</b> (or <a href="https://open.spotify.com/collection/tracks" target="_blank" rel="noopener">open.spotify.com</a>).</li>
-      <li>Go to <b>Liked Songs</b> or a playlist and click any song.</li>
-      <li>Press <kbd>Ctrl</kbd> + <kbd>A</kbd> then <kbd>Ctrl</kbd> + <kbd>C</kbd> (<kbd>⌘</kbd> on a Mac).</li>
-      <li>Paste here:</li>
-    </ol>
-    <textarea class="input paste" id="paste" rows="3" placeholder="Paste here (Ctrl + V)" aria-label="Paste your Spotify songs here">${esc(S.pasteDraft || '')}</textarea>
-    ${p ? `<div class="paste-status ${esc(p.status)}" role="status">
-        ${p.image ? `<img src="${esc(p.image)}" alt="">` : `<span class="ph" aria-hidden="true">${p.status === 'ready' ? '✓' : '…'}</span>`}
-        <span class="spacer">${esc(status)}</span>
-        <button class="btn btn-small btn-ghost" data-action="paste-clear">Remove</button>
-      </div>` : ''}
-    <p class="small muted" style="margin:10px 0 0">Paste several times to add more playlists. Phones can’t copy whole lists, so use a computer.
-      ${`<a href="${loginHref()}">Log in with Spotify</a> instead if your account is on the game’s list.`}</p>
+  const me = here.find((p) => p.id === r.you);
+  const ready = !!me?.ready;
+  const others = waiting.filter((p) => p.id !== r.you).length;
+  const status = ready
+    ? (others ? `Waiting for ${plural(others, 'more player')} <span class="muted">· then ${esc(hostName)} starts · tap to undo</span>` : `Everyone is ready <span class="muted">· waiting for ${esc(hostName)} to start · tap to undo</span>`)
+    : `<span class="muted">${esc(hostName)} starts the game once everyone is ready</span>`;
+  return actionBar(status, `<button class="btn btn-big ${ready ? 'btn-ready on' : 'btn-primary btn-glow'}" data-action="ready" data-value="${!ready}" aria-pressed="${ready}">${ready ? '✓ Ready' : 'I’m ready'}</button>`);
+}
+
+/** Step 1: your music, in tabs (Spotify, Deezer, Paste). */
+function musicCard(me) {
+  const tabs = [['spotify', 'Spotify'], ['deezer', 'Deezer'], ['paste', 'Paste'], ['local', 'Files']];
+  const tab = S.musicTab || (me?.spotify ? 'spotify' : 'deezer');
+  const dot = { spotify: 'var(--spotify)', deezer: 'var(--deezer)', paste: '', local: '' };
+  const body = tab === 'spotify' ? spotifyTab(me) : tab === 'deezer' ? deezerTab(me) : tab === 'local' ? localTab(me) : pasteTab(me);
+  const done = me && hasMusic(me);
+  return `<section class="card glass music-card">
+    <div class="row"><span class="step ${done ? 'done' : ''}" aria-hidden="true">${done ? '✓' : '1'}</span><h2 class="h3">Your music</h2><span class="spacer"></span>
+      <span class="small muted">${me ? esc(sourceSummary(me)) : ''}</span></div>
+    <div class="tabs" role="tablist" aria-label="Where your music comes from">${tabs.map(([k, label]) => `
+      <button role="tab" id="tab-${k}" aria-selected="${tab === k}" class="${tab === k ? 'on' : ''}" data-action="music-tab" data-tab="${k}">${dot[k] ? `<i style="background:${dot[k]}"></i>` : ''}${label}</button>`).join('')}</div>
+    <div class="tab-body" role="tabpanel" aria-labelledby="tab-${tab}">${body}</div>
   </section>`;
 }
 
+function spotifyTab(me) {
+  if (!me?.spotify) {
+    if (!S.me?.spotifyConfigured) return `<p class="muted small">Spotify isn’t set up on this game yet. Use Deezer or the Top Charts.</p>`;
+    return `<p class="muted small">Log in with Spotify to pick your playlists and liked songs (full songs with Premium).</p>
+      <a class="btn btn-spotify" href="${loginHref()}">${spotifyIcon()} Log in with Spotify</a>
+      <p class="small muted" style="margin:10px 0 0">No account on the game’s list? Use the Paste tab instead.</p>`;
+  }
+  const src = me.sources;
+  const lib = S.library;
+  if (S.libraryState === 'loading' || S.libraryState === 'idle') return `${playbackStatus()}<p class="muted small">Loading your library…</p>`;
+  if (S.libraryState === 'error') return `<div class="notice">Couldn’t load your Spotify library${S.libraryError ? ` (${esc(S.libraryError)})` : ''}. <button class="btn btn-small" data-action="reload-library">Retry</button></div>`;
+  const f = S.filter.trim().toLowerCase();
+  const pls = lib.playlists.filter((p) => !f || p.name.toLowerCase().includes(f) || p.owner.toLowerCase().includes(f));
+  const selected = new Set(src.playlists.map((p) => p.id));
+  return `${playbackStatus()}
+    ${lib.playlists.length > 8 ? `<input class="input" id="filter" placeholder="Search your playlists" aria-label="Search your playlists" value="${esc(S.filter)}" style="margin-top:4px">` : ''}
+    <div class="source-list">
+      ${!f ? `<div class="source-row"><button type="button" role="checkbox" aria-checked="${src.liked}" id="src-liked" class="source ${src.liked ? 'on' : ''}" data-action="toggle-liked">
+        <span class="cover liked" aria-hidden="true">♥</span>
+        <span class="meta"><span class="t">Liked Songs</span><span class="s">${lib.likedTotal == null ? 'Your saved tracks' : `${fmt(lib.likedTotal)} songs`}</span></span>
+        <span class="check" aria-hidden="true"></span>
+      </button>${songsButton({ source: 'spotify', id: 'liked', name: 'Liked Songs' })}</div>` : ''}
+      ${pls.map((p) => `<div class="source-row">
+        <button type="button" role="checkbox" aria-checked="${selected.has(p.id)}" id="src-${esc(p.id)}" class="source ${selected.has(p.id) ? 'on' : ''}" data-action="toggle-playlist" data-id="${esc(p.id)}">
+          ${p.image ? `<img class="cover" src="${esc(p.image)}" alt="" loading="lazy">` : `<span class="cover" aria-hidden="true">♫</span>`}
+          <span class="meta"><span class="t">${esc(p.name)}</span><span class="s">${p.total == null ? '' : `${fmt(p.total)} songs · `}${esc(p.owner)}</span></span>
+          <span class="check" aria-hidden="true"></span>
+        </button>${songsButton({ source: 'spotify', id: p.id, name: p.name, image: p.image })}</div>`).join('')}
+      ${!pls.length && f ? `<p class="muted small">No playlist matches “${esc(S.filter)}”.</p>` : ''}
+      ${!lib.playlists.length ? `<p class="muted small">No playlists found on your account.</p>` : ''}
+    </div>`;
+}
+
+function playbackStatus() {
+  const sp = S.me?.spotify;
+  const relogin = `<a class="btn btn-spotify btn-small" href="/login?return=${encodeURIComponent(location.pathname)}">Reconnect Spotify</a>`;
+  if (!sp) return '';
+  if (!sp.streaming) return `<div class="notice info row" style="margin-bottom:10px"><span class="spacer">Reconnect Spotify once to allow full-song playback.</span>${relogin}</div>`;
+  if (sp.premium === false) return `<p class="small muted" style="margin:0 0 8px">Full songs need Spotify Premium, so you’ll hear 30-second clips.</p>`;
+  if (SP.status === 'ready') return `<p class="small" style="margin:0 0 8px;color:var(--spotify)">🎧 Full songs play through Spotify in this tab.</p>`;
+  if (SP.status === 'loading') return `<p class="small muted" style="margin:0 0 8px">Starting the Spotify player…</p>`;
+  if (SP.error) {
+    const fix = /reconnect/i.test(SP.error) ? relogin : '';
+    return `<div class="notice info row" style="margin-bottom:10px"><span class="spacer">${esc(SP.error)}</span>${fix}</div>`;
+  }
+  return '';
+}
+
 /** Deezer: public profile (Loved tracks + playlists), playlist or album links. No login. */
-function viewDeezer(me) {
+function deezerTab(me) {
   const d = me?.deezer;
   const picked = new Set((d?.picks || []).map((x) => x.id));
   const fromProfile = new Set((d?.available || []).map((x) => x.id));
   const extra = (d?.picks || []).filter((x) => !fromProfile.has(x.id)); // pasted playlist/album links
-  const row = (x) => `
+  const row = (x) => `<div class="source-row">
     <button type="button" role="checkbox" aria-checked="${picked.has(x.id)}" id="dz-${esc(x.id)}" class="source ${picked.has(x.id) ? 'on' : ''}" data-action="deezer-toggle" data-id="${esc(x.id)}">
       ${x.loved ? '<span class="cover dz-loved" aria-hidden="true">♥</span>' : x.image ? `<img class="cover" src="${esc(x.image)}" alt="" loading="lazy">` : '<span class="cover" aria-hidden="true">♫</span>'}
       <span class="meta"><span class="t">${esc(x.name)}</span><span class="s">${fmt(x.total)} songs${x.kind === 'album' ? ' · album' : ''}</span></span>
       <span class="check" aria-hidden="true"></span>
-    </button>`;
-  return `<section class="card glass deezer-card">
-    <div class="row">
-      <h2 class="h3"><span class="dz-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Deezer</h2>
-      <span class="spacer"></span><span class="small muted">no login needed</span>
-    </div>
-    ${d?.profile ? `<div class="dz-profile">
+    </button>${songsButton({ source: 'deezer', kind: x.kind || 'playlist', id: x.id, name: x.name, image: x.loved ? null : x.image })}</div>`;
+  return `${d?.profile ? `<div class="dz-profile">
         ${d.profile.image ? `<img class="avatar" src="${esc(d.profile.image)}" alt="">` : ''}
         <span class="spacer"><span class="small muted">Deezer profile</span><b style="display:block">${esc(d.profile.name)}</b></span>
         <button class="btn btn-small btn-ghost" data-action="deezer-clear">Remove</button>
-      </div>` : `<p class="muted small" style="margin:6px 0 0">Paste your <b>Deezer profile link</b> to add your Loved tracks and playlists, or any <b>playlist or album link</b>.
+      </div>` : `<p class="muted small" style="margin:0">Paste your <b>Deezer profile link</b> (your Loved tracks and playlists) or any <b>playlist or album link</b>. No login needed.
         In the Deezer app: your profile → Share → Copy link.</p>`}
     <input class="input" id="deezer-link" style="margin-top:12px" placeholder="${d?.profile ? 'Add another Deezer playlist or album link' : 'https://www.deezer.com/profile/…'}" aria-label="Deezer profile, playlist or album link" value="${esc(S.deezerDraft || '')}" autocomplete="off" spellcheck="false">
     ${(d?.available?.length || extra.length) ? `<div class="source-list">${[...(d?.available || []), ...extra].map(row).join('')}</div>` : ''}
     ${!d?.profile && extra.length ? `<button class="btn btn-small btn-ghost" data-action="deezer-clear" style="margin-top:8px">Remove all Deezer lists</button>` : ''}
     ${S.me?.remembering && (d?.profile || extra.length) ? '<p class="small muted" style="margin:8px 0 0">Saved for next time: on this host’s next games, your Deezer music is back by itself. “Remove” forgets it.</p>' : ''}
-    ${SP.ready ? '' : deezerFullSongs()}
-  </section>`;
+    ${SP.ready ? '' : deezerFullSongs()}`;
 }
 
-/** Full songs through the player's own Deezer account (the Earworm extension). */
+/** Full songs through the player's own Deezer account (the Earworm extension). Folded until needed. */
 function deezerFullSongs() {
-  const box = (body) => `<div class="dz-full">${body}</div>`;
   if (IS_MOBILE) return '';
+  const box = (body) => `<div class="dz-full">${body}</div>`;
   if (!DZ.ext) {
-    return box(`<b>🎧 Full songs with your Deezer account</b>
+    if (!S.dzHelp) return `<button class="fold" data-action="dz-help" aria-expanded="false"><span>🎧 <b>Full songs</b> with the Earworm extension</span></button>`;
+    return box(`<button class="fold open" data-action="dz-help" aria-expanded="true"><span>🎧 <b>Full songs</b> with the Earworm extension</span></button>
       <p class="small muted">Deezer only lets other sites play 30-second clips. With the Earworm extension, the songs play in full in your own deezer.com tab, in sync with everyone.</p>
       <ol class="small muted">
         <li><a href="${DEEZER_EXTENSION}" target="_blank" rel="noopener">Download the extension</a> and unzip it.</li>
@@ -445,88 +554,257 @@ function deezerFullSongs() {
     <button class="btn btn-small" data-action="deezer-full-on">Turn on</button></div>`);
 }
 
-function viewMyMusic(me) {
-  if (!me?.spotify) return viewPasteBox(me);
-  const src = me.sources;
-  const lib = S.library;
-  let body;
-  if (S.libraryState === 'loading' || S.libraryState === 'idle') body = `<p class="muted small">Loading your library…</p>`;
-  else if (S.libraryState === 'error') body = `<div class="notice">Couldn’t load your Spotify library${S.libraryError ? ` (${esc(S.libraryError)})` : ''}. <button class="btn btn-small" data-action="reload-library">Retry</button></div>`;
-  else {
-    const f = S.filter.trim().toLowerCase();
-    const pls = lib.playlists.filter((p) => !f || p.name.toLowerCase().includes(f) || p.owner.toLowerCase().includes(f));
-    const selected = new Set(src.playlists.map((p) => p.id));
-    body = `
-      ${lib.playlists.length > 8 ? `<input class="input" id="filter" placeholder="Search your playlists" aria-label="Search your playlists" value="${esc(S.filter)}" style="margin-top:12px">` : ''}
-      <div class="source-list">
-        ${!f ? `<button type="button" role="checkbox" aria-checked="${src.liked}" id="src-liked" class="source ${src.liked ? 'on' : ''}" data-action="toggle-liked">
-          <span class="cover liked" aria-hidden="true">♥</span>
-          <span class="meta"><span class="t">Liked Songs</span><span class="s">${lib.likedTotal == null ? 'Your saved tracks' : `${fmt(lib.likedTotal)} songs`}</span></span>
-          <span class="check" aria-hidden="true"></span>
-        </button>` : ''}
-        ${pls.map((p) => `
-          <button type="button" role="checkbox" aria-checked="${selected.has(p.id)}" id="src-${esc(p.id)}" class="source ${selected.has(p.id) ? 'on' : ''}" data-action="toggle-playlist" data-id="${esc(p.id)}">
-            ${p.image ? `<img class="cover" src="${esc(p.image)}" alt="" loading="lazy">` : `<span class="cover" aria-hidden="true">♫</span>`}
-            <span class="meta"><span class="t">${esc(p.name)}</span><span class="s">${p.total == null ? '' : `${fmt(p.total)} songs · `}${esc(p.owner)}</span></span>
-            <span class="check" aria-hidden="true"></span>
-          </button>`).join('')}
-        ${!pls.length && f ? `<p class="muted small">No playlist matches “${esc(S.filter)}”.</p>` : ''}
-        ${!lib.playlists.length ? `<p class="muted small">No playlists found on your account.</p>` : ''}
-      </div>`;
-  }
-  return `<section class="card glass">
-    <div class="row"><h2 class="h3">Your music</h2><span class="spacer"></span><span class="small muted">${esc(sourceSummary(me))}</span></div>
-    ${playbackStatus()}
-    ${body}
-  </section>`;
+/** Songs added by copy-paste from the Spotify app (for players without a Spotify login). */
+function pasteTab(me) {
+  if (!S.me?.spotifyConfigured) return `<p class="muted small">Spotify isn’t set up on this game yet, so pasting songs doesn’t work. Use Deezer or the Top Charts.</p>`;
+  const p = me?.pasted;
+  const status = !p ? '' : {
+    pending: 'Looking up your songs…',
+    loading: 'Looking up your songs…',
+    waiting: 'Looking up your songs…',
+    ready: `${plural(p.count, 'song')} in the blend`,
+    error: `Couldn’t look these songs up (${p.reason || 'unknown reason'}). Try pasting them again.`,
+  }[p.status];
+  return `<p class="muted small" style="margin:0 0 10px">Add your liked songs or any playlist by copy-paste:</p>
+    <ol class="steps">
+      <li>Open the <b>Spotify app on a computer</b> (or <a href="https://open.spotify.com/collection/tracks" target="_blank" rel="noopener">open.spotify.com</a>).</li>
+      <li>Go to <b>Liked Songs</b> or a playlist and click any song.</li>
+      <li>Press <kbd>Ctrl</kbd> + <kbd>A</kbd> then <kbd>Ctrl</kbd> + <kbd>C</kbd> (<kbd>⌘</kbd> on a Mac).</li>
+      <li>Paste here:</li>
+    </ol>
+    <textarea class="input paste" id="paste" rows="3" placeholder="Paste here (Ctrl + V)" aria-label="Paste your Spotify songs here">${esc(S.pasteDraft || '')}</textarea>
+    ${p ? `<div class="paste-status ${esc(p.status)}" role="status">
+        ${p.image ? `<img src="${esc(p.image)}" alt="">` : `<span class="ph" aria-hidden="true">${p.status === 'ready' ? '✓' : '…'}</span>`}
+        <span class="spacer">${esc(status)}</span>
+        ${p.status === 'ready' ? songsButton({ source: 'pasted', name: 'Pasted songs', image: p.image }) : ''}
+        <button class="btn btn-small btn-ghost" data-action="paste-clear">Remove</button>
+      </div>` : ''}
+    <p class="small muted" style="margin:10px 0 0">Paste several times to add more playlists. Phones can’t copy whole lists, so use a computer.</p>`;
 }
 
-function playbackStatus() {
-  const sp = S.me?.spotify;
-  const relogin = `<a class="btn btn-spotify btn-small" href="/login?return=${encodeURIComponent(location.pathname)}">Reconnect Spotify</a>`;
-  if (!sp) return '';
-  if (!sp.streaming) return `<div class="notice info row" style="margin-top:12px"><span class="spacer">Reconnect Spotify once to allow full-song playback.</span>${relogin}</div>`;
-  if (sp.premium === false) return `<p class="small muted" style="margin:8px 0 0">Full songs need Spotify Premium, so you’ll hear 30-second clips.</p>`;
-  if (SP.status === 'ready') return `<p class="small" style="margin:8px 0 0;color:var(--spotify)">🎧 Full songs play through Spotify in this tab.</p>`;
-  if (SP.status === 'loading') return `<p class="small muted" style="margin:8px 0 0">Starting the Spotify player…</p>`;
-  if (SP.error) {
-    const fix = /reconnect/i.test(SP.error) ? relogin : '';
-    return `<div class="notice info row" style="margin-top:12px"><span class="spacer">${esc(SP.error)}</span>${fix}</div>`;
-  }
-  return '';
+/** Songs from files on this device: each one's clip is cut here and sent to the game. */
+function localTab(me) {
+  const L = me?.local;
+  const job = LOCAL.job;
+  const folders = 'webkitdirectory' in document.createElement('input');
+  const songs = L?.songs || [];
+  const shown = S.localAll ? songs : songs.slice(0, 8);
+  return `<div class="local-drop" data-drop="local">
+      <p class="muted small" style="margin:0 0 10px">Music videos (.mp4) and songs (.m4a, .mp3…) from this device. Only a 30-second clip of each is sent to the game, not the whole file.</p>
+      <div class="row wrap" style="gap:8px">
+        <button class="btn btn-small" data-action="local-pick">Choose files</button>
+        ${folders ? '<button class="btn btn-small btn-ghost" data-action="local-folder">Choose a folder</button>' : ''}
+        <span class="small muted">or drop them here</span>
+      </div>
+      <input type="file" id="local-files" multiple accept="${LOCAL_ACCEPT}" hidden>
+      ${folders ? '<input type="file" id="local-folder" webkitdirectory multiple hidden>' : ''}
+    </div>
+    ${job ? `<div class="local-progress" role="status">
+        <div class="row"><span class="spacer small">Adding ${Math.min(job.done + 1, job.total)} of ${job.total}${job.current ? ` · <span class="muted">${esc(job.current)}</span>` : ''}</span>
+          <button class="btn btn-small btn-ghost" data-action="local-stop">Stop</button></div>
+        <div class="bar"><i style="width:${Math.round((100 * job.done) / job.total)}%"></i></div>
+      </div>` : ''}
+    ${LOCAL.skipped.length ? `<details class="local-skipped small"><summary>${plural(LOCAL.skipped.length, 'file')} skipped</summary>
+        <ul>${LOCAL.skipped.map((x) => `<li><b>${esc(x.name)}</b>: ${esc(x.why)}</li>`).join('')}</ul></details>` : ''}
+    ${songs.length ? `<div class="row" style="margin:12px 0 6px"><span class="spacer small">${plural(songs.length, 'song')} in the blend</span>
+        <button class="btn btn-small btn-ghost" data-action="local-clear">Remove all</button></div>
+      <ul class="local-list">${shown.map((t) => `<li>
+          ${t.image ? `<img class="cover" src="${esc(t.image)}" alt="" loading="lazy">` : '<span class="cover" aria-hidden="true">♫</span>'}
+          <span class="meta"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}</span></span>
+          <button class="btn btn-small btn-ghost" data-action="local-remove" data-key="${esc(t.key)}" aria-label="Remove ${esc(t.title)}" title="Remove">✕</button>
+        </li>`).join('')}</ul>
+      ${songs.length > 8 ? `<button class="btn btn-small btn-ghost" data-action="local-all">${S.localAll ? 'Show fewer' : `Show all ${songs.length}`}</button>` : ''}` : ''}`;
 }
 
-/** The mix as a wall of covers: every picked playlist, framed in its owner's color. */
-function blendMosaic(r, contributors, useCharts) {
-  const tiles = [];
-  for (const p of contributors) {
-    const owner = esc(p.name);
-    for (const x of p.deezer?.picks || []) {
-      tiles.push(`<div class="tile ${x.loved ? 'dz-loved' : ''}" style="--pc:${colorOf(p.id)}" title="“${esc(x.name)}” from ${owner}’s Deezer">
-        ${x.loved ? '<span aria-hidden="true">♥</span>' : x.image ? `<img src="${esc(x.image)}" alt="" loading="lazy">` : '<span aria-hidden="true">♫</span>'}
-        <b class="tile-count dz">Deezer</b><em>${owner}</em></div>`);
-    }
-    if (p.pasted?.count) {
-      tiles.push(`<div class="tile pasted" style="--pc:${colorOf(p.id)}" title="${fmt(p.pasted.count)} songs pasted by ${owner}">
-        ${p.pasted.image ? `<img src="${esc(p.pasted.image)}" alt="" loading="lazy">` : '<span aria-hidden="true">📋</span>'}
-        <b class="tile-count">${fmt(p.pasted.count)}</b><em>${owner}</em></div>`);
-    }
-    if (p.sources.liked) {
-      tiles.push(`<div class="tile liked" style="--pc:${colorOf(p.id)}" title="${owner}’s Liked Songs"><span aria-hidden="true">♥</span><em>${owner}</em></div>`);
-    }
-    for (const pl of p.sources.playlists) {
-      tiles.push(`<div class="tile" style="--pc:${colorOf(p.id)}" title="“${esc(pl.name)}” from ${owner}">
-        ${pl.image ? `<img src="${esc(pl.image)}" alt="" loading="lazy">` : '<span aria-hidden="true">♫</span>'}<em>${owner}</em></div>`);
+// ---------------------------------------------------------------- a list's songs: leave some out
+// Its own layer, drawn only when it changes (the lobby is redrawn whenever anyone does anything,
+// which would reset the list's scroll and the filter box).
+const $panel = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'panel-root' }));
+let panelOpener = null;
+
+function openList(src, opener) {
+  panelOpener = opener ? { action: opener.dataset.action, source: opener.dataset.source, id: opener.dataset.id } : null;
+  S.panel = { ...src, songs: [], next: 0, total: null, loading: false, error: null, filter: '', changed: new Map() };
+  renderPanel();
+  loadListPage();
+}
+
+function closeList() {
+  S.panel = null;
+  renderPanel();
+  // Back to the button that opened it (redrawn since, so found again).
+  const o = panelOpener;
+  if (o) document.querySelector(`[data-action="open-list"][data-source="${CSS.escape(o.source)}"][data-id="${CSS.escape(o.id || '')}"]`)?.focus();
+}
+
+async function loadListPage() {
+  const P = S.panel;
+  if (!P || P.loading || P.next == null) return;
+  P.loading = true;
+  P.error = null;
+  renderPanel();
+  const q = new URLSearchParams({ source: P.source, id: P.id || '', kind: P.kind || '', offset: P.next });
+  try {
+    const res = await fetch(`/api/list-songs?${q}`);
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || `error ${res.status}`);
+    if (S.panel !== P) return;
+    const seen = new Set(P.songs.map((t) => t.key));
+    P.songs.push(...body.songs.filter((t) => !seen.has(t.key) && seen.add(t.key)));
+    P.next = body.next;
+    P.total = body.total;
+  } catch (e) {
+    if (S.panel === P) P.error = e.message;
+  } finally {
+    if (S.panel === P) {
+      P.loading = false;
+      renderPanel();
     }
   }
-  if (useCharts) {
-    const mini = S.covers.slice(0, 4);
-    tiles.push(`<div class="tile charts" style="--pc:${CHART_COLOR}" title="Top Charts">
-      ${mini.length === 4 ? `<div class="mini">${mini.map((u) => `<img src="${esc(u)}" alt="" loading="lazy">`).join('')}</div>` : '<span aria-hidden="true">★</span>'}<em>Top 100</em></div>`);
+}
+
+const songOut = (P, t) => (P.changed.has(t.key) ? P.changed.get(t.key) : t.out);
+
+function panelCount(P) {
+  const out = P.songs.filter((t) => songOut(P, t)).length;
+  const shown = P.total == null ? '' : P.songs.length < P.total ? `${fmt(P.songs.length)} of ${fmt(P.total)} songs loaded` : plural(P.total, 'song');
+  return [shown, out ? `${plural(out, 'song')} left out` : ''].filter(Boolean).join(' · ');
+}
+
+/** The songs on screen: the ones loaded, narrowed by the find box. */
+function panelShown(P) {
+  const f = P.filter.trim().toLowerCase();
+  return f ? P.songs.filter((t) => `${t.title} ${t.artist}`.toLowerCase().includes(f)) : P.songs;
+}
+
+function panelRows(P) {
+  const list = panelShown(P);
+  if (!list.length) return P.songs.length ? `<li class="muted small">No loaded song matches “${esc(P.filter)}”.</li>` : '';
+  return list.map((t) => {
+    const out = songOut(P, t);
+    return `<li><button type="button" role="checkbox" aria-checked="${!out}" class="song-row ${out ? 'out' : ''}" data-action="toggle-song" data-key="${esc(t.key)}">
+      ${t.image ? `<img class="cover" src="${esc(t.image)}" alt="" loading="lazy">` : '<span class="cover" aria-hidden="true">♫</span>'}
+      <span class="meta"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}</span></span>
+      <span class="check" aria-hidden="true"></span>
+    </button></li>`;
+  }).join('');
+}
+
+function panelFooter(P) {
+  const shown = panelShown(P);
+  const ticked = shown.filter((t) => !songOut(P, t)).length;
+  const out = shown.length - ticked;
+  // What "all" means: the songs found by the find box, or every song loaded (more may follow).
+  const which = P.filter.trim() ? (n) => `these ${n}` : P.next != null ? (n) => `the ${n} loaded` : (n) => `all ${n}`;
+  return `${P.loading ? '<span class="small muted spacer">Loading songs…</span>'
+      : P.error ? `<span class="small spacer">Couldn’t load the songs (${esc(P.error)}).</span><button class="btn btn-small" data-action="more-songs">Try again</button>`
+      : P.next != null ? '<span class="spacer"></span><button class="btn btn-small" data-action="more-songs">Load more songs</button>'
+      : '<span class="spacer"></span>'}
+    ${ticked ? `<button class="btn btn-small btn-ghost" data-action="untick-all">Untick ${which(ticked)}</button>` : ''}
+    ${out ? `<button class="btn btn-small btn-ghost" data-action="tick-all">Tick ${which(out)}</button>` : ''}
+    <button class="btn btn-small btn-primary" data-action="close-list">Done</button>`;
+}
+
+function renderPanel() {
+  const P = S.panel;
+  document.body.classList.toggle('panel-open', !!P);
+  if (!P) {
+    $panel.innerHTML = '';
+    return;
   }
-  const shown = tiles.slice(0, 15);
-  const more = tiles.length - shown.length;
-  return `<div class="mosaic" role="img" aria-label="${tiles.length} sources in the mix">${shown.join('')}${more > 0 ? `<div class="tile more">+${more}</div>` : ''}</div>`;
+  const top = $panel.querySelector('.panel-list')?.scrollTop || 0;
+  const first = !$panel.firstElementChild;
+  // Keep the keyboard where it was across the redraw (same button, same song, the find box).
+  const had = $panel.contains(document.activeElement) ? document.activeElement : null;
+  const again = had && (had.id ? `#${CSS.escape(had.id)}` : had.dataset.key ? `[data-key="${CSS.escape(had.dataset.key)}"]` : had.dataset.action ? `[data-action="${had.dataset.action}"]` : null);
+  const via = P.source === 'deezer' ? 'Deezer' : 'Spotify';
+  $panel.innerHTML = `<div class="panel-backdrop" data-action="close-list"></div>
+    <section class="panel glass" role="dialog" aria-modal="true" aria-labelledby="panel-title">
+      <header class="row">
+        ${P.image ? `<img class="panel-cover" src="${esc(P.image)}" alt="">` : ''}
+        <div class="spacer" style="min-width:0"><h2 class="h3" id="panel-title">${esc(P.name)}</h2><p class="small muted" id="panel-count" aria-live="polite">${panelCount(P)}</p></div>
+        <button class="btn btn-small btn-ghost" data-action="close-list" aria-label="Close">✕</button>
+      </header>
+      <p class="small muted" style="margin:0">Untick the songs you don’t want in the game. Nothing changes on ${via}: they just won’t come up from your music.</p>
+      ${P.songs.length > 12 ? `<input class="input" id="panel-filter" placeholder="Find a song (in the songs loaded)" aria-label="Find a song" value="${esc(P.filter)}" autocomplete="off">` : ''}
+      <ul class="panel-list">${panelRows(P)}</ul>
+      <footer class="row wrap">${panelFooter(P)}</footer>
+    </section>`;
+  const list = $panel.querySelector('.panel-list');
+  if (list) list.scrollTop = top;
+  const back = again && $panel.querySelector(`.panel ${again}`);
+  if (back) {
+    back.focus({ preventScroll: true });
+    if (back.id === 'panel-filter') back.setSelectionRange(back.value.length, back.value.length);
+  } else if (first || had) $panel.querySelector('[aria-label="Close"]')?.focus();
+}
+
+/** Every song on screen in or out, sent in one go. */
+function setShownOut(out) {
+  const P = S.panel;
+  if (!P) return;
+  const keys = panelShown(P).filter((t) => songOut(P, t) !== out).map((t) => t.key);
+  if (!keys.length) return;
+  for (const k of keys) P.changed.set(k, out);
+  socket.emit('song:exclude-many', { keys, out });
+  renderPanel();
+  announce(`${plural(keys.length, 'song')} ${out ? 'left out' : 'back in'}.`);
+}
+
+function setSongOut(key, out) {
+  const P = S.panel;
+  if (!P) return;
+  P.changed.set(key, out);
+  socket.emit('song:exclude', { key, out });
+}
+
+// Files waiting to be added, one at a time (each file is read whole to cut its clip).
+const LOCAL = { queue: [], job: null, skipped: [], stop: false };
+
+function addLocalFiles(list) {
+  const files = [...list].filter(isSongFile);
+  const ignored = list.length - files.length;
+  if (!files.length) return toast(list.length ? 'No song or video files there.' : 'No files.');
+  if (ignored) toast(`${plural(ignored, 'file')} that aren’t songs or videos left out.`);
+  if (!LOCAL.job) LOCAL.skipped = [];
+  LOCAL.queue.push(...files);
+  if (LOCAL.job) {
+    LOCAL.job.total += files.length;
+    return render();
+  }
+  runLocalQueue();
+}
+
+async function runLocalQueue() {
+  LOCAL.stop = false;
+  LOCAL.job = { total: LOCAL.queue.length, done: 0, current: null, added: 0 };
+  const upload = async (blob, type) => {
+    const res = await fetch('/api/local/file', { method: 'POST', headers: { 'Content-Type': type }, body: blob });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.ok) throw new Error(body.error || `the upload failed (${res.status})`);
+    return body.id;
+  };
+  const send = (song) => new Promise((resolve) => socket.timeout(20000).emit('local:add', { songs: [song] }, (err, res) => resolve(err ? { ok: false, error: 'the game didn’t answer' } : res)));
+  while (LOCAL.queue.length && !LOCAL.stop) {
+    const file = LOCAL.queue.shift();
+    LOCAL.job.current = file.name;
+    render();
+    try {
+      const res = await send(await prepareSong(file, upload));
+      if (!res?.ok) throw new Error(res?.error || 'not added');
+      if (res.added) LOCAL.job.added++;
+      else LOCAL.skipped.push({ name: file.name, why: 'already in your songs' });
+    } catch (e) {
+      LOCAL.skipped.push({ name: file.name, why: e.message || 'couldn’t be read' });
+    }
+    LOCAL.job.done++;
+  }
+  const { added } = LOCAL.job;
+  LOCAL.queue = [];
+  LOCAL.job = null;
+  render();
+  if (added) toast(`${plural(added, 'song')} added`);
+  announce(`${plural(added, 'song')} added from your files${LOCAL.skipped.length ? `, ${LOCAL.skipped.length} skipped` : ''}.`);
 }
 
 /** Any number of rounds, typed by the host (the buttons are quick picks). */
@@ -535,7 +813,7 @@ function roundsBox(r, host) {
   const typing = document.activeElement?.id === 'set-rounds-custom' && S.roundsDraft != null;
   const value = typing ? S.roundsDraft : custom ? r.settings.rounds : '';
   return `<input type="number" id="set-rounds-custom" class="rounds-custom ${custom ? 'on' : ''}" min="1" max="${MAX_ROUNDS}" step="1" inputmode="numeric"
-    value="${esc(String(value))}" placeholder="…" ${host ? '' : 'disabled'} aria-label="Other number of rounds, 1 to ${MAX_ROUNDS}" title="Any number from 1 to ${MAX_ROUNDS}">`;
+    value="${esc(String(value))}" placeholder="…" ${host ? '' : 'disabled'} aria-label="Other number of songs, 1 to ${MAX_ROUNDS}" title="Any number from 1 to ${MAX_ROUNDS}">`;
 }
 
 let roundsTimer = null;
@@ -543,43 +821,21 @@ function submitRounds(text) {
   clearTimeout(roundsTimer);
   if (String(text).trim() === '') return;
   const n = Number(text);
-  if (!Number.isInteger(n) || n < 1 || n > MAX_ROUNDS) return toast(`Pick a number of rounds from 1 to ${MAX_ROUNDS}.`);
+  if (!Number.isInteger(n) || n < 1 || n > MAX_ROUNDS) return toast(`Pick a number of songs from 1 to ${MAX_ROUNDS}.`);
   if (n !== S.room?.settings.rounds) socket.emit('settings:set', { rounds: n });
 }
 
-/** Host: "Start game", only once everyone else said they're ready. Others: their own Ready button. */
-function startRow(r, host, hostName, here) {
-  const waiting = here.filter((p) => p.id !== r.hostId && !p.ready);
-  if (host) {
-    const names = waiting.map((p) => esc(p.name)).join(', ');
-    return `<div class="start-row">
-      <button class="btn btn-primary btn-big ${waiting.length ? '' : 'btn-glow'}" data-action="start" ${waiting.length ? 'disabled aria-disabled="true"' : ''}>▶ Start game</button>
-      <span class="muted small">${here.length < 2
-        ? 'Share the code. Or play solo to warm up.'
-        : waiting.length
-          ? `Waiting for ${names} to be ready…`
-          : 'Everyone is ready!'}</span>
-    </div>`;
-  }
-  const me = here.find((p) => p.id === r.you);
-  const ready = !!me?.ready;
-  const others = waiting.filter((p) => p.id !== r.you).length;
-  return `<div class="start-row">
-    <button class="btn btn-big ${ready ? 'btn-ready on' : 'btn-primary btn-glow'}" data-action="ready" data-value="${!ready}" aria-pressed="${ready}">${ready ? '✓ Ready' : 'I’m ready'}</button>
-    <span class="muted small">${ready
-      ? (others ? `Waiting for ${plural(others, 'more player')} to be ready, then ${esc(hostName)} starts the game. Click again if you’re not ready anymore.` : `Everyone is ready. Waiting for ${esc(hostName)} to start the game…`)
-      : 'Click when you’re ready. The host can start once everyone is.'}</span>
-  </div>`;
-}
+const START_LABEL = { intro: 'From the start', middle: 'Mid-song', random: 'Random' };
 
-function viewBlend(r, host, hostName) {
-  const contributors = r.players.filter((p) => (p.spotify && (p.sources.liked || p.sources.playlists.length)) || p.pasted?.count || p.deezer?.picks?.length);
+/** Step 2: the game settings (the host changes them; the others see a summary), and the blend. */
+function settingsCard(r, host) {
+  const contributors = r.players.filter(hasMusic);
   const parts = contributors.map((p) => ({ id: p.id, name: p.name, n: p.estimate }));
   const useCharts = r.settings.charts || !contributors.length;
   if (useCharts) parts.push({ id: 'charts', name: 'Top Charts', n: 100 });
-  const dis = host ? '' : 'disabled';
-  const seg = (key, label, opts, text = (o) => o) => `<div class="seg" role="group" aria-label="${label}">${opts.map((o) => `<button ${dis} id="set-${key}-${o}" aria-pressed="${r.settings[key] === o}" class="${r.settings[key] === o ? 'on' : ''}" data-action="setting" data-key="${key}" data-value="${o}">${text(o)}</button>`).join('')}</div>`;
-  const tog = (key, label) => `<button ${dis} id="set-${key}" class="toggle ${r.settings[key] ? 'on' : ''}" role="switch" aria-label="${label}" aria-checked="${r.settings[key]}" data-action="setting" data-key="${key}" data-value="${!r.settings[key]}"></button>`;
+  const st = r.settings;
+  const seg = (key, label, opts, text = (o) => o) => `<div class="seg" role="group" aria-label="${label}">${opts.map((o) => `<button id="set-${key}-${o}" aria-pressed="${st[key] === o}" class="${st[key] === o ? 'on' : ''}" data-action="setting" data-key="${key}" data-value="${o}">${text(o)}</button>`).join('')}</div>`;
+  const tog = (key, label) => `<button id="set-${key}" class="toggle ${st[key] ? 'on' : ''}" role="switch" aria-label="${label}" aria-checked="${st[key]}" data-action="setting" data-key="${key}" data-value="${!st[key]}"></button>`;
 
   const here = r.players.filter((p) => p.connected);
   const onClips = here.filter((p) => p.audio !== 'spotify' && p.audio !== 'deezer');
@@ -591,35 +847,46 @@ function viewBlend(r, host, hostName) {
       ? 'Everyone hears 30-second clips, so only songs that have a clip are used.'
       : `${onClips.map((p) => p.name).join(', ')} will hear 30-second clips, so everyone hears the same clip, in sync. Only songs that have a clip are used.`;
 
-  return `<section class="card glass blend-card">
-    <div class="row"><h2 class="h3">The blend</h2><span class="spacer"></span><span class="small muted">${plural(parts.length, 'source')}</span></div>
-    <p class="muted small" style="margin:6px 0 0">${contributors.length
-      ? (() => {
-          const n = parts.length;
-          const each = Math.floor(r.settings.rounds / n);
-          const split = r.settings.rounds % n ? `${each}–${each + 1}` : `${each}`;
-          return `Same number of rounds for everyone: ${split} each out of ${r.settings.rounds}, mixed in random order${r.settings.preferShared ? ', with a couple of songs you have in common first' : ''}.`;
-        })()
-      : 'Nobody has added music yet, so the game will use the Top Charts. Tick some playlists or paste your songs to make it personal.'}</p>
-    ${blendMosaic(r, contributors, useCharts)}
-    <div class="blend-bar" aria-hidden="true">${parts.map((p) => `<span style="flex-grow:1;--c:${colorOf(p.id)};${phaseDelay(3000)}" title="${esc(p.name)}"></span>`).join('')}</div>
-    <div class="blend-legend">${parts.map((p) => `<span><i style="background:${colorOf(p.id)}"></i>${esc(p.name)} <span class="muted">${p.id === 'charts' ? 'top 100' : `~${fmt(p.n)}`}</span></span>`).join('')}</div>
-    <div class="settings">
-      <div class="setting"><span>Rounds</span><span class="rounds-pick">${seg('rounds', 'Rounds', ROUND_OPTIONS)}${roundsBox(r, host)}</span></div>
-      <div class="setting"><span>Time to answer</span>${seg('roundTime', 'Time to answer', TIME_OPTIONS, (o) => `${o}s`)}</div>
-      <div class="setting"><span>Songs start</span>${seg('startAt', 'Where songs start', ['intro', 'middle', 'random'], (o) => ({ intro: 'From the start', middle: 'Mid-song', random: 'Random' })[o])}</div>
-      <div class="setting"><span>A few songs in common first <span class="small muted">(max 20%)</span></span>${tog('preferShared', 'A few songs in common first')}</div>
-      <div class="setting"><span>Mix in the Top Charts</span>${tog('charts', 'Mix in the Top Charts')}</div>
-      <div class="setting"><span>Avoid songs already played <span class="small muted">(in this room)</span></span>${tog('noRepeats', 'Avoid songs already played in this room')}</div>
+  const n = parts.length;
+  const each = Math.floor(st.rounds / n);
+  const split = st.rounds % n ? `${each}–${each + 1}` : `${each}`;
+  const blendText = contributors.length
+    ? `Same number of songs for everyone: ${split} each out of ${st.rounds}, in random order${st.preferShared ? ', with a few songs you have in common first' : ''}.`
+    : 'Nobody has added music yet, so the game uses the Top Charts.';
+
+  const extras = [
+    ['preferShared', 'A few songs in common first', 'Songs in common first'],
+    ['charts', 'Mix in the Top Charts', 'Top Charts mixed in'],
+    ['noRepeats', 'Avoid songs already played in this room', 'No repeats'],
+  ];
+  const controls = host
+    ? `<div class="settings">
+        <div class="setting"><span>Songs</span><span class="rounds-pick">${seg('rounds', 'Number of songs', ROUND_OPTIONS)}${roundsBox(r, host)}</span></div>
+        <div class="setting"><span>Time to answer</span>${seg('roundTime', 'Time to answer', TIME_OPTIONS, (o) => `${o}s`)}</div>
+        <div class="setting"><span>Songs start</span>${seg('startAt', 'Where songs start', ['intro', 'middle', 'random'], (o) => START_LABEL[o])}</div>
+        <button class="fold ${S.moreOpts ? 'open' : ''}" data-action="more-opts" aria-expanded="${!!S.moreOpts}"><span><b>More options</b> · ${extras.filter(([k]) => st[k]).map(([, , short]) => short).join(', ') || 'common songs, Top Charts, no repeats'}</span></button>
+        ${S.moreOpts ? extras.map(([k, label]) => `<div class="setting"><span>${label}</span>${tog(k, label)}</div>`).join('') : ''}
+      </div>`
+    : `<div class="summary-line">
+        <span>${plural(st.rounds, 'song')}</span><span>${st.roundTime} s to answer</span><span>${START_LABEL[st.startAt] || st.startAt}${st.startAt === 'random' ? ' start' : ''}</span>
+        ${extras.filter(([k]) => st[k]).map(([, , short]) => `<span>${short}</span>`).join('')}
+      </div>`;
+
+  return `<section class="card glass settings-card">
+    <div class="row"><span class="step" aria-hidden="true">2</span><h2 class="h3">${host ? 'Game settings' : 'The game'}</h2><span class="spacer"></span>
+      <span class="small muted">${host ? 'Only you can change these' : 'The host picks these'}</span></div>
+    ${controls}
+    <div class="blend">
+      <div class="blend-bar" aria-hidden="true">${parts.map((p) => `<span style="flex-grow:1;--c:${colorOf(p.id)};${phaseDelay(3000)}" title="${esc(p.name)}"></span>`).join('')}</div>
+      <div class="blend-legend">${parts.map((p) => `<span><i style="background:${colorOf(p.id)}"></i>${esc(p.name)} <span class="muted">${p.id === 'charts' ? 'top 100' : `~${fmt(p.n)}`}</span></span>`).join('')}</div>
+      <p class="small muted" style="margin:8px 0 0">${esc(blendText)} ${esc(audioNote)}</p>
     </div>
-    <p class="small muted" style="margin:16px 0 0">${esc(audioNote)}</p>
-    ${startRow(r, host, hostName, here)}
   </section>`;
 }
 
 function viewLoading() {
   const l = S.room.loading || { message: 'Getting ready…', progress: 0 };
-  return `<div class="topbar">${logo()}</div>
+  return `${appBar()}
   <div class="center-stage"><div>
     <div class="tt-slot tt-big" data-turntable></div>
     <h1 style="font-size:1.8rem">Mixing your blend</h1>
@@ -632,11 +899,11 @@ function viewLoading() {
 function ranking(players, { gained = false, counting = false, showAnswered = false } = {}) {
   const sorted = [...players].sort((a, b) => b.score - a.score);
   return `<ul class="ranking">${sorted.map((p, i) => `
-    <li class="rank ${p.id === S.room.you ? 'me' : ''} ${i === 0 && p.score > 0 ? 'lead' : ''}" data-id="${esc(p.id)}" style="${p.connected ? '' : 'opacity:.45'}">
+    <li class="rank ${p.id === S.room.you ? 'me' : ''} ${i === 0 && p.score > 0 ? 'lead' : ''}" data-id="${esc(p.id)}" style="${p.connected ? '' : 'opacity:.5'}">
       <span class="pos">${i === 0 && p.score > 0 ? '👑' : i + 1}</span>${avatar(p, 'sm')}
       <span class="nm">${esc(p.name)}
         <span class="st">${showAnswered
-          ? p.answered ? `<b class="ok">${p.answerRank === 1 ? '⚡ 1st' : `✓ ${ordinal(p.answerRank)}`}</b> · ${secs(p.answerMs)}` : 'listening…'
+          ? p.answered ? `<b class="ok">✓</b> answered · ${secs(p.answerMs)}` : 'listening…'
           : p.streak > 1 ? `🔥 ${p.streak} in a row` : ''}</span>
       </span>
       <span style="text-align:right">
@@ -659,15 +926,46 @@ function mixNotice(r) {
   </div>`;
 }
 
+/** Song 3 of 10, with a dot per song. */
+function progressRow(g, extra = '') {
+  return `<div class="game-head">
+    <span class="songno"><span class="long">Song ${g.index + 1} of ${g.total}</span><span class="short" aria-hidden="true">${g.index + 1}/${g.total}</span></span>
+    <span class="dots" aria-hidden="true">${Array.from({ length: g.total }, (_, i) => `<i class="${i < g.index ? 'd' : i === g.index ? 'n' : ''}"></i>`).join('')}</span>
+    ${extra}
+  </div>`;
+}
+
+/** Phones: your place and points on one line, above everything. */
+function rankStrip(r, reveal) {
+  const sorted = [...r.players].sort((a, b) => b.score - a.score);
+  const i = sorted.findIndex((p) => p.id === r.you);
+  if (i < 0) return '';
+  const me = sorted[i];
+  const ahead = sorted[i - 1];
+  const right = reveal
+    ? `<span class="${me.lastPoints ? 'gain' : 'muted'}">+${fmt(me.lastPoints || 0)} this round</span>`
+    : ahead
+      ? `<span class="muted">${ahead.score === me.score ? `Tied with ${esc(ahead.name)}` : `${esc(ahead.name)} +${fmt(ahead.score - me.score)} ahead`}</span>`
+      : sorted.length > 1 && me.score > sorted[1].score ? '<span class="muted">You’re in the lead</span>' : '';
+  return `<div class="rankstrip">${avatar(me, 'sm')}<b>${ordinal(i + 1)}</b><span class="muted">· ${fmt(me.score)} pts</span><span class="spacer"></span>${right}</div>`;
+}
+
+/** At the reveal: the fastest right answer. */
+function fastestLine(players, results) {
+  const order = byAnswerOrder(players);
+  const fastestRight = order.find((p) => results[p.id]?.correct);
+  return `<div class="fastest small">${fastestRight ? `⚡ Fastest: <b>${esc(fastestRight.name)}</b> ${secs(fastestRight.answerMs)}` : order.length ? 'Nobody got it right' : 'Nobody answered'}</div>`;
+}
+
 function viewGame(fresh) {
   const r = S.room;
   const g = r.game;
   if (g.phase === 'countdown') {
-    return `<div class="topbar">${logo()}<span class="spacer"></span><span class="round-pill">Song ${g.index + 1} of ${g.total}</span></div>
+    return `${appBar()}
     <div class="center-stage"><div>
       <h1 class="sr-only">Song ${g.index + 1} of ${g.total} is about to start</h1>
       ${g.index === 0 ? mixNotice(r) : ''}
-      <div class="label">${g.index === 0 ? 'Get ready' : 'Next song in'}</div>
+      <div class="label">${g.index === 0 ? 'Get ready' : `Song ${g.index + 1} of ${g.total} in`}</div>
       <div class="tt-wrap">
         <div class="tt-slot tt-big" data-turntable></div>
         <div class="countdown-num" data-countdown aria-hidden="true">3</div>
@@ -678,39 +976,46 @@ function viewGame(fresh) {
   const mine = g.myChoice;
   const myResult = reveal?.results[r.you];
   const roundKey = `${r.code}:${g.index}`;
+  const here = r.players.filter((p) => p.connected);
+  const answeredCount = here.filter((p) => p.answered).length;
 
-  let text;
+  let top;
   if (reveal) {
     const t = reveal.track;
+    const right = g.choices.find((c) => c.correct);
+    const me = r.players.find((p) => p.id === r.you);
+    const banner = myResult?.correct
+      ? `<div class="result good ${fresh ? 'rise' : ''}" role="status"><span class="big">Right · +<span ${fresh ? `data-count-from="0" data-count-to="${myResult.points}"` : ''}>${fresh ? 0 : fmt(myResult.points)}</span></span>
+          <span class="spacer"></span><span class="muted">${me?.answerRank ? `${ordinal(me.answerRank)} to answer · ${secs(me.answerMs)}` : ''}</span></div>`
+      : `<div class="result bad ${fresh ? 'rise' : ''}" role="status"><span class="big">${mine ? 'Wrong' : 'Too slow'} · it was ${right ? right.id.toUpperCase() : '?'}</span>
+          <span class="spacer"></span><span class="muted">${mine ? `You picked ${mine.toUpperCase()}` : 'No answer'}</span></div>`;
     const owners = reveal.from.map((n) => {
       const p = r.players.find((x) => x.name === n);
       return `<span class="chip ${reveal.shared ? 'shared' : ''}"><i style="background:${p ? colorOf(p.id) : CHART_COLOR}"></i>${esc(n)}</span>`;
     }).join('');
-    text = `<div class="label">${reveal.shared ? '🤝 In common between' : 'From the library of'}</div>
-      <div class="from">${owners}</div>
-      <h2 class="reveal-title">${esc(t.title)}</h2>
-      <div class="muted">${esc(t.artists.join(', '))}${t.album ? ` · <span class="small">${esc(t.album)}</span>` : ''}</div>
-      ${holdersLine(reveal.holders)}
-      ${firstLine(r.players, reveal.results)}
-      <div class="save-row">${saveButton(t, g.index)}</div>`;
+    top = `${banner}
+      <div class="card glass songcard">
+        ${t.image ? `<img class="art" src="${esc(t.image)}" alt="">` : '<div class="tt-slot tt-stage" data-turntable></div>'}
+        <div class="songcard-text">
+          <div class="label">${reveal.shared ? '🤝 In common between' : 'From the library of'} <span class="from">${owners}</span></div>
+          <h2 class="reveal-title">${esc(t.title)}</h2>
+          <div class="muted">${esc(t.artists.join(', '))}${t.album ? ` · <span class="small">${esc(t.album)}</span>` : ''}</div>
+          ${fastestLine(r.players, reveal.results)}
+          ${holdersLine(reveal.holders)}
+        </div>
+        <div class="save-row">${saveButton(t, g.index)}</div>
+      </div>`;
   } else {
-    // In the order they clicked: who buzzed first, and how fast (not what they picked).
-    const answered = byAnswerOrder(r.players);
-    text = `<div class="label">Song ${g.index + 1} of ${g.total}</div>
-      <h2>${mine ? 'Locked in! See what the others picked…' : 'What’s playing?'}</h2>
-      <ol class="answered-row" aria-label="Answered, in order">${answered.map((p) => `
-        <li class="buzz ${p.answerRank === 1 ? 'first' : ''} ${isNew(`a${roundKey}`, p.id) ? 'pop' : ''}" title="${esc(p.name)}: ${ordinal(p.answerRank)} in ${secs(p.answerMs)}">
-          <span class="rank-no">${p.answerRank === 1 ? '⚡' : ordinal(p.answerRank)}</span>${avatar(p, 'sm')}<span class="buzz-name">${esc(p.name)}</span><span class="buzz-time">${secs(p.answerMs)}</span>
-        </li>`).join('')}
-      </ol>
-      ${answered.length ? `<div class="small muted" style="margin-top:6px">${answered.length}/${r.players.filter((p) => p.connected).length} answered</div>` : ''}`;
+    top = `<div class="card glass stage">
+        <div class="tt-slot tt-stage" data-turntable></div>
+        <div class="stage-text">
+          <div class="label">${mine ? 'Locked in' : 'Listen'}</div>
+          <h2>${mine ? 'See what the others picked…' : 'What’s playing?'}</h2>
+          <p class="muted">${answeredCount ? `${answeredCount} of ${here.length} answered` : 'Pick the title. Faster right answers score more.'}</p>
+        </div>
+        <div class="ring" data-timer-ring style="--p:1" aria-hidden="true"><b data-timer-num>${g.duration}</b></div>
+      </div>`;
   }
-
-  const pop = reveal
-    ? myResult?.correct
-      ? `<div class="points-pop good ${fresh ? 'rise' : ''}">+<span ${fresh ? `data-count-from="0" data-count-to="${myResult.points}"` : ''}>${fresh ? 0 : fmt(myResult.points)}</span>${myResult.sixSeven ? '<small class="six-seven-tag">6.7 s · ×1.5</small>' : ''}</div>`
-      : `<div class="points-pop bad ${fresh ? 'rise' : ''}">${mine ? 'Not this time' : 'Too slow!'}</div>`
-    : '';
 
   const choices = g.choices.map((c, i) => {
     let cls = '';
@@ -724,32 +1029,25 @@ function viewGame(fresh) {
       aria-label="${c.id.toUpperCase()}: ${esc(c.title)} by ${esc(c.artist)}${state}" aria-keyshortcuts="${i + 1}"
       ${reveal || mine ? 'aria-disabled="true"' : ''}>
       <span class="letter" aria-hidden="true">${c.id.toUpperCase()}</span>
+      ${reveal || mine ? '' : `<kbd class="key" aria-hidden="true">${i + 1}</kbd>`}
       <span class="ct">${esc(c.title)}</span>
       <span class="ca">${esc(c.artist)}</span>
       ${c.pickedBy ? `<span class="pickers">${pickers.map((p) => `<span class="picker ${isNew(`pk${roundKey}`, `${c.id}:${p.id}`) ? 'pop' : ''}" title="${esc(p.name)}: ${ordinal(p.answerRank)}, ${secs(p.answerMs)}">${avatar(p, 'sm')}<small>${p.answerRank === 1 ? '⚡' : ''}${secs(p.answerMs)}</small></span>`).join('')}</span>` : ''}
     </button>`;
   }).join('');
 
-  return `<div class="topbar">${logo()}<span class="spacer"></span><span class="small muted">Room ${esc(r.code)}</span></div>
-  ${g.index === 0 ? mixNotice(r) : ''}
-  <div class="game">
-    <div>
-      <div class="game-head">
-        <h1 class="round-pill"><span class="sr-only">Song </span>${g.index + 1}<span aria-hidden="true">/</span><span class="sr-only"> of </span>${g.total}</h1>
-        <div class="timer" data-timer-bar aria-hidden="true"><span style="width:${reveal ? 0 : 100}%"></span></div>
-        <span class="timer-num" data-timer-num aria-hidden="true">${reveal ? '' : g.duration}</span>
-      </div>
-      <div class="card stage glass ${reveal ? 'is-reveal' : ''}">
-        <div class="tt-slot tt-stage" data-turntable></div>
-        <div class="stage-text">${text}</div>
-        ${pop}
-      </div>
+  return `${appBar()}
+  <h1 class="sr-only">Song ${g.index + 1} of ${g.total}</h1>
+  <div class="game ${reveal ? 'is-reveal' : 'is-question'}">
+    <div class="game-main">
+      ${progressRow(g, reveal ? '<span class="next muted small" data-next></span>' : '')}
+      ${rankStrip(r, !!reveal)}
+      ${top}
       <div class="choices">${choices}</div>
     </div>
-    <aside class="card glass">
-      <h2 class="h3">Ranking</h2>
+    <aside class="card glass ranking-card">
+      <div class="row"><h2 class="h3">Ranking</h2><span class="spacer"></span><span class="small muted">${reveal ? 'this round' : `${answeredCount} of ${here.length} answered`}</span></div>
       ${ranking(r.players, { gained: !!reveal, counting: !!reveal && fresh, showAnswered: !reveal })}
-      <label class="vol">🔈<input type="range" id="volume" min="0" max="1" step="0.05" value="${volume}" aria-label="Volume">🔊</label>
     </aside>
   </div>`;
 }
@@ -776,6 +1074,7 @@ function viewFinal(fresh) {
   const r = S.room;
   const sorted = [...r.players].sort((a, b) => b.score - a.score);
   const [p1, p2, p3] = sorted;
+  const hostName = r.players.find((p) => p.id === r.hostId)?.name || 'the host';
   const place = (p, n) => (p
     ? `<div class="place p${n} ${fresh ? 'rise' : ''}">
         ${n === 1 ? '<span class="crown" aria-hidden="true">👑</span>' : ''}${avatar(p)}
@@ -783,20 +1082,17 @@ function viewFinal(fresh) {
         <div class="block" style="--pc:${colorOf(p.id)}">${n}</div></div>`
     : '<div></div>');
   const winnerIsMe = p1?.id === r.you;
-  return `<div class="topbar">${logo()}<span class="spacer"></span><button class="btn btn-small btn-ghost" data-action="leave">Leave room</button></div>
-  <div style="text-align:center;margin:8px 0 6px">
+  return `${appBar()}
+  <div style="text-align:center;margin:4px 0 6px">
     <div class="label">Game over</div>
-    <h1 class="final-title">${winnerIsMe ? 'You win! 🏆' : `${esc(p1?.name || '')} wins!`}</h1>
-    <div class="start-row" style="justify-content:center;margin-top:12px">
-      ${isHost() ? `<button class="btn btn-primary btn-big btn-glow" data-action="lobby">Play again</button>` : `<span class="muted">Waiting for the host to start another round…</span>`}
-    </div>
+    <h1 class="final-title">${winnerIsMe ? 'You win!' : `${esc(p1?.name || '')} wins!`}</h1>
   </div>
   <div class="podium">${place(p2, 2)}${place(p1, 1)}${place(p3, 3)}</div>
   ${bestOfView(r.final.bestOf, fresh)}
   ${mixNotice(r)}
   <div class="final-grid">
     <section class="card glass"><h2 class="h3">Final standings</h2>${ranking(r.players)}</section>
-    <section class="card glass"><h2 class="h3">Tracklist</h2>
+    <section class="card glass" id="tracklist"><h2 class="h3">Tracklist</h2>
       <p class="muted small" style="margin:6px 0 0">Liked one? Open it in Spotify.</p>
       <ul class="track-grid">${r.final.tracks.map((t, i) => `
         <li style="animation-delay:${fresh ? i * 60 : 0}ms" class="${fresh ? 'enter' : ''}">
@@ -811,7 +1107,11 @@ function viewFinal(fresh) {
           ${S.me?.spotify ? `<span class="card-save">${saveButton(t, i, true)}</span>` : ''}
         </li>`).join('')}</ul>
     </section>
-  </div>`;
+  </div>
+  ${actionBar(
+    isHost() ? 'Same players, new songs <span class="muted">· everyone says they’re ready again</span>' : `<span class="muted">Waiting for ${esc(hostName)} to start another game</span>`,
+    `<button class="btn btn-small" data-action="to-tracklist">See tracklist ↓</button>${isHost() ? '<button class="btn btn-primary btn-big btn-glow" data-action="lobby">Play again</button>' : ''}`,
+  )}`;
 }
 
 // ---------------------------------------------------------------- render
@@ -842,6 +1142,7 @@ function render() {
   else html = viewLoading();
   $app.innerHTML = html;
   document.body.classList.toggle('at-home', !r);
+  document.body.classList.toggle('has-actionbar', !!$app.querySelector('.actionbar'));
 
   document.querySelectorAll('.source-list').forEach((el, i) => { el.scrollTop = scrollers[i] || 0; });
   if (focusId) {
@@ -942,7 +1243,7 @@ function announceChanges(prev, st) {
       const me = st.players.find((p) => p.id === st.you);
       const first = byAnswerOrder(st.players)[0];
       const firstText = first ? ` ${first.id === st.you ? 'You were' : `${first.name} was`} first to answer.` : '';
-      announce(`${res?.correct ? `Correct, plus ${res.points} points${res.sixSeven ? ' (6.7 seconds: times 1.5)' : ''}.` : res ? 'Wrong.' : 'Time’s up.'} It was ${c.title} by ${c.artist}.${firstText} You have ${me?.score ?? 0} points.`);
+      announce(`${res?.correct ? `Correct, plus ${res.points} points.` : res ? 'Wrong.' : 'Time’s up.'} It was ${c.title} by ${c.artist}.${firstText} You have ${me?.score ?? 0} points.`);
     }
   }
   if (st.state === 'final' && prev?.state !== 'final') {
@@ -972,16 +1273,18 @@ function tick() {
       cd.classList.add('beat');
     }
   }
-  const bar = document.querySelector('[data-timer-bar]');
+  const next = document.querySelector('[data-next]');
+  if (next) {
+    const s = Math.ceil(left / 1000);
+    next.textContent = g.phase !== 'reveal' || left <= 0 ? '' : g.index + 1 < g.total ? `Next song in ${s} s` : `Results in ${s} s`;
+  }
+  const ring = document.querySelector('[data-timer-ring]');
   const num = document.querySelector('[data-timer-num]');
-  if (bar && g.phase === 'question') {
+  if (ring && g.phase === 'question') {
     const total = g.duration * 1000;
-    bar.firstElementChild.style.width = `${(left / total) * 100}%`;
-    bar.classList.toggle('low', left < 4000);
-    if (num) {
-      num.textContent = Math.ceil(left / 1000);
-      num.classList.toggle('low', left < 4000);
-    }
+    ring.style.setProperty('--p', (left / total).toFixed(4));
+    ring.classList.toggle('low', left < 4000);
+    if (num) num.textContent = Math.ceil(left / 1000);
     const warnKey = `${S.room.code}:${g.index}`;
     if (left > 0 && left < 5000 && !g.myChoice && warned !== warnKey) {
       warned = warnKey;
@@ -1501,6 +1804,8 @@ function syncAudio() {
       if (dzKey !== null && dzKey !== key) { dzKey = null; clearTimeout(dzCheckTimer); }
       dzPrepare(g, key);
     } else {
+      // A clip round (a song from someone's file, say) after a Deezer one: silence the Deezer tab.
+      if (dzKey !== null && dzKey !== key) { ext('stop'); dzKey = null; dzPreparedKey = null; clearTimeout(dzCheckTimer); }
       prepareClip(g, key);
     }
   } else if (g.phase === 'question') {
@@ -1615,6 +1920,7 @@ const actions = {
   },
   'forget-code'() { S.pendingCode = null; history.replaceState(null, '', '/'); render(); },
   leave() {
+    if (S.room?.state === 'playing' && !confirm('Leave the game? Your points stay on the board, but you stop playing.')) return;
     socket.emit('room:leave');
     S.room = null;
     history.replaceState(null, '', '/');
@@ -1656,6 +1962,41 @@ const actions = {
     render();
   },
   'paste-clear'() { socket.emit('pasted:clear'); },
+  'local-pick'() { document.getElementById('local-files')?.click(); },
+  'local-folder'() { document.getElementById('local-folder')?.click(); },
+  'local-stop'() { LOCAL.stop = true; LOCAL.queue = []; if (LOCAL.job) LOCAL.job.total = LOCAL.job.done + 1; render(); },
+  'local-remove'(e, el) { socket.emit('local:remove', { key: el.dataset.key }); },
+  'local-clear'() {
+    const n = myPlayer()?.local?.count || 0;
+    if (confirm(`Remove all ${plural(n, 'song')} from your files?`)) socket.emit('local:clear');
+  },
+  'local-all'() { S.localAll = !S.localAll; render(); },
+  'open-list'(e, el) {
+    const d = el.dataset;
+    openList({ source: d.source, id: d.id, kind: d.kind, name: d.name, image: d.image || null }, el);
+  },
+  'close-list'() { closeList(); },
+  'more-songs'() { loadListPage(); },
+  'toggle-song'(e, el) {
+    const P = S.panel;
+    const t = P?.songs.find((x) => x.key === el.dataset.key);
+    if (!t) return;
+    const out = !songOut(P, t);
+    setSongOut(t.key, out);
+    // Just this row and the count: a full redraw would jump the list back to the top.
+    el.classList.toggle('out', out);
+    el.setAttribute('aria-checked', String(!out));
+    $panel.querySelector('#panel-count').textContent = panelCount(P);
+    $panel.querySelector('.panel footer').innerHTML = panelFooter(P);
+  },
+  'tick-all'() { setShownOut(false); },
+  'untick-all'() { setShownOut(true); },
+  'toggle-lists'(e, el) {
+    const id = el.dataset.id;
+    if (S.openLists.has(id)) S.openLists.delete(id);
+    else S.openLists.add(id);
+    render();
+  },
   like(e, el) {
     e.preventDefault();
     const g = S.room?.game;
@@ -1730,6 +2071,15 @@ const actions = {
     render();
   },
   lobby() { socket.emit('game:lobby'); },
+  'music-tab'(e, el) { S.musicTab = el.dataset.tab; render(); },
+  'home-tab'(e, el) {
+    const typed = document.getElementById('name')?.value.trim();
+    if (typed && S.me) S.me.name = typed.slice(0, 20); // the tabs redraw the card: keep the name
+    S.homeTab = el.dataset.tab;
+    render(); document.getElementById(el.dataset.tab === 'join' ? 'code' : 'name')?.focus(); },
+  'dz-help'() { S.dzHelp = !S.dzHelp; render(); },
+  'more-opts'() { S.moreOpts = !S.moreOpts; render(); },
+  'to-tracklist'() { document.getElementById('tracklist')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); },
 };
 
 document.addEventListener('click', (e) => {
@@ -1813,6 +2163,11 @@ function submitPaste() {
 
 document.addEventListener('input', (e) => {
   if (e.target.id === 'filter') { S.filter = e.target.value; render(); }
+  if (e.target.id === 'panel-filter' && S.panel) {
+    S.panel.filter = e.target.value;
+    $panel.querySelector('.panel-list').innerHTML = panelRows(S.panel);
+    $panel.querySelector('.panel footer').innerHTML = panelFooter(S.panel);
+  }
   if (e.target.id === 'paste') {
     S.pasteDraft = e.target.value;
     clearTimeout(pasteTimer);
@@ -1840,7 +2195,30 @@ document.addEventListener('input', (e) => {
   if (e.target.id === 'code') e.target.value = e.target.value.toUpperCase().replace(/[^A-Z]/g, '');
 });
 
+document.addEventListener('change', (e) => {
+  if (e.target.id === 'local-files' || e.target.id === 'local-folder') {
+    addLocalFiles([...e.target.files]);
+    e.target.value = '';
+  }
+});
+// Files dropped on the Files tab.
+document.addEventListener('dragover', (e) => {
+  const zone = e.target.closest?.('[data-drop="local"]');
+  if (!zone || !e.dataTransfer?.types.includes('Files')) return;
+  e.preventDefault();
+  zone.classList.add('over');
+});
+document.addEventListener('dragleave', (e) => e.target.closest?.('[data-drop="local"]')?.classList.remove('over'));
+document.addEventListener('drop', (e) => {
+  const zone = e.target.closest?.('[data-drop="local"]');
+  if (!zone) return;
+  e.preventDefault();
+  zone.classList.remove('over');
+  addLocalFiles([...(e.dataTransfer?.files || [])]);
+});
+
 document.addEventListener('keydown', (e) => {
+  if (S.panel && e.key === 'Escape') { closeList(); return; }
   // A key press also counts as permission to play sound.
   ensureAudioGraph();
   unlockAudio();
@@ -1855,10 +2233,10 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Enter' && (e.target.id === 'code' || e.target.id === 'name')) {
-    const btn = document.querySelector('[data-action="join"]') && (e.target.id === 'code' || S.pendingCode)
-      ? document.querySelector('[data-action="join"]')
-      : document.querySelector('[data-action="create"]');
-    btn?.click();
+    // Join tab: from the name, go on to the code first. Create tab (or an invite link): go.
+    const code = document.getElementById('code');
+    if (e.target.id === 'name' && code && !code.value.trim()) return code.focus();
+    (document.querySelector('[data-action="join"]') || document.querySelector('[data-action="create"]'))?.click();
   }
   // 1-4 / A-D to answer
   const g = S.room?.game;
@@ -1875,6 +2253,8 @@ socket.on('room:state', (st) => {
   // Rough clock until the round trips have measured it properly (see syncClock).
   if (!clock.synced) S.offset = st.serverNow - Date.now();
   const prev = S.room;
+  // Clips from players' files come as paths on this game ("/media/…"): compared with audio.src later.
+  if (st.game) for (const k of ['audio', 'nextAudio']) if (st.game[k]) st.game[k] = new URL(st.game[k], location.href).href;
   S.room = st;
   announceChanges(prev, st);
   syncAudio();
@@ -1933,8 +2313,9 @@ async function resumeRememberedLogin() {
   } catch {
     return false; // no storage: don't risk going round in circles
   }
-  // Only go if that page answers (no internet, GitHub down: just play without the detour).
-  const reachable = await fetch(rem.page, { mode: 'no-cors', cache: 'no-store', signal: AbortSignal.timeout(2500) }).then(() => true, () => false);
+  // Only go if that page is really there (no internet, GitHub down, Pages turned off: a 404 counts
+  // as missing too): just play without the detour. GitHub Pages allows reading the status (CORS *).
+  const reachable = await fetch(rem.page, { cache: 'no-store', signal: AbortSignal.timeout(2500) }).then((r) => r.ok, () => false);
   if (!reachable) return false;
   const url = new URL(rem.page);
   url.search = new URLSearchParams({ host: rem.host, origin: rem.origin, sig: rem.sig, return: location.href }).toString();

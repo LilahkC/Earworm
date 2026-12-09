@@ -6,10 +6,11 @@ import { Server } from 'socket.io';
 import { createPkce, authorizeUrl, exchangeCode, SpotifyClient, hasStreaming, tokenHooks } from './lib/spotify.js';
 import { createRememberStore } from './lib/remember.js';
 import { Room } from './lib/room.js';
-import { chartTracks } from './lib/deezer.js';
+import { chartTracks, deezerListPage } from './lib/deezer.js';
 import { uid, roomCode, cleanName } from './lib/util.js';
 
 import { APP_DIR, DATA_DIR, prepareAppFiles } from './lib/paths.js';
+import { createLocalStore, cleanLocalSong, kindOf, CLIP_MAX_BYTES } from './lib/localsongs.js';
 
 prepareAppFiles(); // as Earworm.exe: unpack the game files (once)
 try {
@@ -40,6 +41,8 @@ const RELAY = (process.env.SPOTIFY_RELAY !== undefined ? process.env.SPOTIFY_REL
 const SECURE = BASE_URL.startsWith('https://');
 // Remembered logins (see lib/remember.js): the relay's "remember" page sits next to its login page.
 const REMEMBER_PAGE = /\/callback\/?$/.test(RELAY) ? RELAY.replace(/callback\/?$/, 'remember/') : '';
+// Clips and covers cut from players' own files (lib/localsongs.js).
+const localStore = createLocalStore(process.env.EARWORM_LOCAL_DIR || path.join(DATA_DIR, '.data', 'local'));
 const remember = createRememberStore(process.env.EARWORM_REMEMBER_FILE || path.join(DATA_DIR, '.data', 'remembered.json'));
 const rememberedAuth = new WeakMap(); // a session's Spotify tokens -> its remembered login
 tokenHooks.onRefresh = (auth) => {
@@ -76,8 +79,8 @@ const sessionsByPlayer = new Map(); // playerId -> session
 function getSession(sid) {
   let s = sessions.get(sid);
   if (!s) {
-    // rememberId: this browser's record on this host (lib/remember.js); savedDeezer: its Deezer music to put back
-    s = { sid, playerId: uid(9), name: '', spotify: null, profile: null, oauth: null, roomCode: null, sockets: 0, logoutTimer: null, rememberId: null, savedDeezer: null };
+    // rememberId: this browser's record on this host (lib/remember.js); savedDeezer / savedLocal: its Deezer music and songs from files to put back
+    s = { sid, playerId: uid(9), name: '', spotify: null, profile: null, oauth: null, roomCode: null, sockets: 0, logoutTimer: null, rememberId: null, savedDeezer: null, savedLocal: null, savedExcluded: null };
     sessions.set(sid, s);
     sessionsByPlayer.set(s.playerId, s);
   }
@@ -230,6 +233,8 @@ app.post('/api/remember', async (req, res) => {
   const rec = remember.find(key);
   if (rec?.name && !s.name) s.name = cleanName(rec.name);
   if (rec?.deezer) s.savedDeezer = rec.deezer;
+  if (rec?.local) s.savedLocal = rec.local;
+  if (rec?.excluded) s.savedExcluded = rec.excluded;
   let error = null;
   if (rec?.auth && !s.spotify && CLIENT_ID) {
     rememberedAuth.set(rec.auth, rec.id);
@@ -329,8 +334,62 @@ app.get('/api/covers', async (req, res) => {
   res.set('Cache-Control', 'public, max-age=600').json([...new Set(tracks.map((t) => t.image).filter(Boolean))].slice(0, 42));
 });
 
+// The songs of one of the player's lists, a page at a time, each marked if they left it out.
+//   source=spotify&id=<playlist id | liked>  (their Spotify login)
+//   source=deezer&kind=playlist|album&id=<id>
+//   source=pasted  (their pasted songs, looked up as needed)
+app.get('/api/list-songs', async (req, res) => {
+  const s = req.session;
+  const room = s.roomCode && rooms.get(s.roomCode);
+  if (!room?.players.has(s.playerId)) return res.status(403).json({ error: 'Join a room first.' });
+  const { source, id = '', kind = '', offset = 0 } = req.query;
+  try {
+    let page;
+    if (source === 'spotify') {
+      if (!s.spotify) return res.status(401).json({ error: 'Log in with Spotify first.' });
+      if (id !== 'liked' && !/^[\w-]{1,64}$/.test(id)) return res.status(400).json({ error: 'Unknown playlist.' });
+      page = await new SpotifyClient(s.spotify, CLIENT_ID).listPage(id, offset);
+    } else if (source === 'deezer') {
+      if (!['playlist', 'album'].includes(kind) || !/^\d{1,20}$/.test(id)) return res.status(400).json({ error: 'Unknown Deezer list.' });
+      page = await deezerListPage(kind, id, offset);
+    } else if (source === 'pasted') {
+      page = await room.pastedPage(s.playerId, offset);
+    } else return res.status(400).json({ error: 'Unknown list.' });
+    res.json({
+      ...page,
+      songs: page.songs.map((t) => ({ key: t.key, title: t.title, artist: t.artists.join(', '), image: t.image || null, out: room.isExcluded(s.playerId, t.key) })),
+    });
+  } catch (e) {
+    // 424, not 5xx: the tunnel replaces 5xx answers with its own error page.
+    res.status(424).json({ error: e.message, retryAfter: e.retryAfter || null });
+  }
+});
+
+// A clip or cover cut from a player's file, uploaded by their browser (only while in a room).
+app.post('/api/local/file', express.raw({ type: ['audio/wav', 'image/jpeg'], limit: CLIP_MAX_BYTES }), (req, res) => {
+  if (!req.session.roomCode || !rooms.get(req.session.roomCode)) return res.status(403).json({ ok: false, error: 'Join a room first.' });
+  const kind = kindOf(req.headers['content-type']);
+  if (!kind || !Buffer.isBuffer(req.body)) return res.status(400).json({ ok: false, error: 'Only WAV clips and JPEG covers can be uploaded.' });
+  try {
+    res.json({ ok: true, id: localStore.save(req.body, kind) });
+  } catch (e) {
+    res.status(400).json({ ok: false, error: e.message });
+  }
+});
+app.get('/media/:file', (req, res) => {
+  const m = /^([a-f0-9]{32}).(wav|jpg)$/.exec(req.params.file);
+  if (!m || !localStore.has(m[1], m[2])) return res.status(404).end();
+  // Named by their content: they never change.
+  res.sendFile(localStore.pathOf(m[1], m[2]), { maxAge: '30d', immutable: true, headers: { 'Content-Type': localStore.typeOf(m[2]) } });
+});
+
 app.get('/r/:code', (req, res) => res.sendFile(path.join(PUBLIC_DIR, 'index.html')));
 app.use(express.static(PUBLIC_DIR));
+// A refused upload (too big, cut off) answers in JSON, like the rest of the upload route.
+app.use((err, req, res, next) => {
+  if (req.path !== '/api/local/file') return next(err);
+  res.status(err.status || 400).json({ ok: false, error: err.status === 413 ? 'That clip is too big.' : 'The upload didn’t arrive. Try again.' });
+});
 
 // ---------- realtime ----------
 
@@ -384,6 +443,8 @@ io.on('connection', (socket) => {
     r.join(playerInfo(s), socket.id);
     if (!s.spotify) remember.set(s.rememberId, 'name', s.name); // a guest's name, for next time
     r.restoreDeezer(s.playerId, s.savedDeezer); // their Deezer music, as they left it
+    r.restoreExcluded(s.playerId, s.savedExcluded); // the songs they left out
+    r.restoreLocal(s.playerId, (s.savedLocal || []).map((x) => cleanLocalSong(x, localStore)).filter(Boolean)); // and their songs from files
     ack?.({ ok: true, code: r.code });
   };
   // Keep this player's Deezer music for next time (after each change).
@@ -391,6 +452,12 @@ io.on('connection', (socket) => {
     if (!room) return;
     s.savedDeezer = room.deezerOf(s.playerId);
     remember.set(s.rememberId, 'deezer', s.savedDeezer);
+  };
+
+  const keepLocal = () => {
+    if (!room) return;
+    s.savedLocal = room.localOf(s.playerId);
+    remember.set(s.rememberId, 'local', s.savedLocal);
   };
 
   socket.on('room:create', ({ name } = {}, ack) => enter(createRoom(), name, ack));
@@ -455,6 +522,42 @@ io.on('connection', (socket) => {
   socket.on('deezer:clear', () => {
     room?.clearDeezer(s.playerId);
     keepDeezer(); // "Remove" also forgets it
+  });
+  // Songs the player leaves out of their lists (and puts back).
+  const keepExcluded = () => {
+    if (!room) return;
+    s.savedExcluded = room.excludedOf(s.playerId);
+    remember.set(s.rememberId, 'excluded', s.savedExcluded);
+  };
+  socket.on('song:exclude', ({ key, out = true } = {}) => {
+    room?.setExcluded(s.playerId, String(key || ''), out !== false);
+    keepExcluded();
+  });
+  socket.on('song:exclude-many', ({ keys, out = true } = {}) => {
+    room?.setExcludedMany(s.playerId, Array.isArray(keys) ? keys.map(String) : [], out !== false);
+    keepExcluded();
+  });
+  socket.on('song:include-all', () => {
+    room?.clearExcluded(s.playerId);
+    keepExcluded();
+  });
+  // Songs from the player's own files: the clips are uploaded first (/api/local/file).
+  socket.on('local:add', ({ songs } = {}, ack) => {
+    if (typeof ack !== 'function') return;
+    if (!room) return ack({ ok: false, error: 'Join a room first.' });
+    const clean = (Array.isArray(songs) ? songs : []).slice(0, 50).map((x) => cleanLocalSong(x, localStore)).filter(Boolean);
+    if (!clean.length) return ack({ ok: false, error: 'That song’s clip didn’t arrive. Try again.' });
+    const result = room.addLocal(s.playerId, clean);
+    if (result.ok) keepLocal();
+    ack(result);
+  });
+  socket.on('local:remove', ({ key } = {}) => {
+    room?.removeLocal(s.playerId, String(key || ''));
+    keepLocal();
+  });
+  socket.on('local:clear', () => {
+    room?.clearLocal(s.playerId);
+    keepLocal(); // "Remove all" also forgets them
   });
   socket.on('audio:mode', ({ mode } = {}) => room?.setAudio(s.playerId, mode));
   socket.on('settings:set', (settings) => room?.setSettings(s.playerId, settings));

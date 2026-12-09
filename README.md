@@ -1,12 +1,14 @@
 # Earworm
 
-A multiplayer guess-the-song game. Everyone brings their music (Spotify, Deezer or copy-paste), the game blends it, and you race to name each song.
+A multiplayer guess-the-song game. Everyone brings their music (Spotify, Deezer, copy-paste or their own files), the game blends it, and you race to name each song.
 
 - **Live rooms:** create a room, send the invite link, and everyone hears the same song at the same time.
 - **Your music:**
   - **Spotify:** log in and pick playlists or Liked Songs. Premium on a computer plays the **full song**.
   - **Deezer:** paste your profile link to add your Loved tracks and playlists. No login needed.
   - **Copy-paste:** in the Spotify app on a computer, open a list, press Ctrl+A then Ctrl+C, and paste. No login needed.
+  - **Files:** music videos (.mp4) and songs (.m4a, .mp3…) from your device. Only a 30-second clip of each is sent to the game.
+- **Leave songs out:** open any of your lists (**Songs**) and untick the songs you don't want in the game.
 - **Fair blend:** every player gets the same number of rounds (10 rounds, 2 players → 5 each), drawn at random and mixed.
 - **Tricky choices:** the wrong answers come from the same album or artist.
 
@@ -105,6 +107,8 @@ npm start         # server only, http://127.0.0.1:3000
 | `lib/remember.js` | Remembered logins: the host's key pair and the players it remembers |
 | `lib/deezer.js` | 30-second clips, Deezer profiles/playlists, artist songs, public song-link look-up |
 | `lib/names.js` | Japanese artist names in English (MusicBrainz, kana romanization) |
+| `lib/localsongs.js` | Songs from players' own files: the uploaded 30-second clips and covers, kept in `.data/local` and served from `/media/` |
+| `public/localfiles.js` | The Files tab's work in the browser: tags (MP4/M4A, MP3), cutting the 30-second clip, the cover |
 | `public/` | The game page (vanilla JS), visual effects, Spotify web player |
 | `docs/` | GitHub Pages: the fixed Spotify login relay (`docs/callback/`) and the "log in once" page (`docs/remember/`) |
 | `extension/` | Browser extension: full songs for Deezer players, in their own deezer.com tab |
