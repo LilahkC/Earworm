@@ -567,6 +567,7 @@ io.on('connection', (socket) => {
   });
   socket.on('ready:set', ({ ready } = {}) => room?.setReady(s.playerId, ready));
   socket.on('answer', ({ choiceId } = {}) => room?.answer(s.playerId, choiceId, oneWayLag()));
+  socket.on('react', ({ emoji } = {}) => room?.react(s.playerId, String(emoji || '')));
   // Clock sync: browsers measure round trips to know the server's time to a few ms.
   socket.on('time:ping', (ack) => typeof ack === 'function' && ack(Date.now()));
   socket.on('track:like', async ({ index, like = true } = {}, ack) => {

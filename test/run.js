@@ -15,7 +15,8 @@ import { normalizeSpotifyTrack, trackKey, cleanTitle, extractTrackIds, shuffle }
 import { SpotifyClient, spotifyPause, tokenHooks } from '../lib/spotify.js';
 import { createRememberStore } from '../lib/remember.js';
 import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly } from '../lib/deezer.js';
-import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS, bestOf, localTrack, publicTrack } from '../lib/room.js';
+import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS, bestOf, localTrack, publicTrack, REACTIONS } from '../lib/room.js';
+import { LibraryIndex } from '../lib/libindex.js';
 import { createLocalStore, cleanLocalSong, kindOf } from '../lib/localsongs.js';
 import { fromFileName, readTags } from '../public/localfiles.js';
 import { isJapanese, romanizeKana, toEnglish, romanizeTitle } from '../lib/names.js';
@@ -1150,6 +1151,93 @@ await test('No repeats with only songs from files: once all were played, they co
     const n = [...count].filter(([k]) => k.startsWith(who)).map(([, v]) => v);
     assert.ok(Math.max(...n) - Math.min(...n) <= 1, `${who}'s songs come back evenly: ${n}`);
   }
+  room.destroy();
+});
+
+await test('speed round: an option (off, 1, 3 or 5 s); everyone hears the same clip, twice', async () => {
+  const clip = (owner, n) => lib(owner, n).map((x, i) => ({ ...x, spotifyId: `${owner}${i}`.padEnd(22, 'z'), deezerId: 100 + i, preview: `https://clip/${owner}${i}`, durationMs: 200_000 }));
+  const songs = clip('sp', 20);
+  const client = () => ({ playlistTracks: async () => songs, searchTrack: async () => null, likedAmong: async () => new Set() });
+  const room = new Room('SPED', { emit: () => {}, spotifyFor: client, deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n, romanizeTitle: async (x) => x });
+  assert.equal(room.settings.speed, 0, 'off by default: the normal game');
+  room.join({ id: 'h', name: 'H', spotify: true }, 'h');
+  room.setAudio('h', 'spotify');
+  room.setSources('h', { liked: false, playlists: [{ id: 'p', name: 'P', total: 20 }] });
+  for (const bad of [2, '3', 10, -1, null, true]) { room.setSettings('h', { speed: bad }); assert.equal(room.settings.speed, 0, `refuses ${bad}`); }
+  room.setSettings('h', { rounds: 5 });
+  // Off: Spotify Premium plays the full song.
+  await room.start('h');
+  assert.equal(room.state, 'playing', room.notice || '');
+  let v = room.view('h').game;
+  assert.ok(v.spotifyUri, 'full songs when the speed round is off');
+  assert.equal(v.speed, null);
+  room.state = 'lobby';
+  for (const s of [1, 3, 5]) { room.setSettings('h', { speed: s }); assert.equal(room.settings.speed, s); }
+  room.setSettings('h', { speed: 3 });
+  await room.start('h');
+  assert.equal(room.state, 'playing', room.notice || '');
+  v = room.view('h').game;
+  assert.deepEqual(v.speed, { ms: 3000, plays: 2, gapMs: 1000 });
+  assert.equal(v.spotifyUri, null, 'a clip, not the full song: only a clip can be cut to the second');
+  assert.ok(v.audio?.startsWith('https://clip/'), 'everyone gets the clip');
+  room.setSettings('h', { speed: 0 }); // only in the lobby
+  assert.equal(room.settings.speed, 3);
+  room.destroy();
+});
+
+await test('“Only songs in common”: only songs at least two players have (in their lists or libraries)', async () => {
+  const withClip = (x, i) => ({ ...x, deezerId: 500 + i, preview: `https://clip/${i}` });
+  const shared = Array.from({ length: 6 }, (_, i) => T(`Common ${i}`, `Band ${i}`));
+  const of = { h: [...lib('h', 20), ...shared].map(withClip), g: [...lib('g', 20), ...shared].map(withClip) };
+  const room = new Room('COMN', { emit: () => {}, spotifyFor: (id) => ({ playlistTracks: async () => of[id], searchTrack: async () => null, likedAmong: async () => new Set() }), deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n, romanizeTitle: async (x) => x });
+  for (const id of ['h', 'g']) {
+    room.join({ id, name: id.toUpperCase(), spotify: true }, id);
+    room.setSources(id, { liked: false, playlists: [{ id: 'p', name: 'P', total: 26 }] });
+  }
+  assert.equal(room.settings.sharedOnly, false);
+  room.setSettings('h', { sharedOnly: 'yes' });
+  assert.equal(room.settings.sharedOnly, false);
+  room.setSettings('h', { sharedOnly: true, rounds: 10, noRepeats: false });
+  // G also has "h song 3", in a list not picked for the game: it counts as in common too.
+  room.players.get('g').index = new LibraryIndex();
+  room.players.get('g').index.add([T('h song 3', 'h artist 3')], 'Old playlist');
+  await room.start('h');
+  assert.equal(room.state, 'playing', room.notice || '');
+  const titles = room.game.rounds.map((r) => r.track.title).sort();
+  assert.deepEqual(titles, [...shared.map((x) => x.title), 'h song 3'].sort(), 'the 7 songs in common, nothing else');
+  assert.ok(room.game.warnings.some((w) => /Only found 7 playable songs in common/.test(w)), room.game.warnings.join(' | '));
+  for (const r of room.game.rounds) assert.deepEqual([...r.owners].sort(), ['g', 'h'], 'the reveal says who has it');
+  room.state = 'lobby';
+  // Nothing in common: say so, and the game doesn't start.
+  of.g = lib('g', 20).map(withClip);
+  room.players.get('g').index = null;
+  await room.start('h');
+  assert.equal(room.state, 'lobby');
+  assert.match(room.notice, /No songs in common/);
+  room.destroy();
+});
+
+await test('reactions: during the reveal only, to everyone at once, as many as players like', async () => {
+  const sent = [];
+  const songs = lib('x', 10).map((x, i) => ({ ...x, deezerId: 1 + i, preview: 'https://clip' }));
+  const room = new Room('REAC', { emit: (sid, ev, data) => ev === 'room:reaction' && sent.push([sid, data]), spotifyFor: () => ({ playlistTracks: async () => songs, likedAmong: async () => new Set() }), deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n, romanizeTitle: async (x) => x });
+  room.join({ id: 'h', name: 'H', spotify: true }, 'sock-h');
+  room.join({ id: 'g', name: 'G', spotify: false }, 'sock-g');
+  room.setSources('h', { liked: false, playlists: [{ id: 'p', name: 'P', total: 10 }] });
+  assert.equal(room.react('g', '🔥'), false, 'not in the lobby');
+  room.setSettings('h', { rounds: 3 });
+  await room.start('h');
+  assert.equal(room.react('g', '🔥'), false, 'not while guessing');
+  room.game.phase = 'question';
+  room.reveal();
+  assert.equal(room.react('g', '🍕'), false, 'only the emojis on offer');
+  assert.equal(room.react('g', REACTIONS[0]), true);
+  assert.deepEqual(sent.map(([sid]) => sid).sort(), ['sock-g', 'sock-h'], 'everyone sees it');
+  assert.deepEqual(sent[0][1], { from: 'g', emoji: REACTIONS[0] });
+  let ok = 0;
+  for (let i = 0; i < 100; i++) ok += room.react('g', '😂') ? 1 : 0;
+  assert.equal(ok, 100, 'no limit');
+  assert.equal(room.react('h', '👏'), true, 'others still can');
   room.destroy();
 });
 

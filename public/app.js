@@ -826,6 +826,9 @@ function submitRounds(text) {
 }
 
 const START_LABEL = { intro: 'From the start', middle: 'Mid-song', random: 'Random' };
+const COMMON_LABEL = { mix: 'Saved for last', first: 'A few first', only: 'Only those' };
+// Same list as the server's (lib/room.js REACTIONS), with names for screen readers.
+const REACTIONS = [['🔥', 'Fire'], ['😂', 'Laughing'], ['😮', 'Surprised'], ['😭', 'Crying'], ['👏', 'Applause'], ['💀', 'Dead'], ['🤯', 'Mind blown'], ['❤️', 'Love']];
 
 /** Step 2: the game settings (the host changes them; the others see a summary), and the blend. */
 function settingsCard(r, host) {
@@ -839,7 +842,9 @@ function settingsCard(r, host) {
 
   const here = r.players.filter((p) => p.connected);
   const onClips = here.filter((p) => p.audio !== 'spotify' && p.audio !== 'deezer');
-  const audioNote = !onClips.length
+  const audioNote = st.speed
+    ? `⚡ Speed round: everyone hears ${st.speed} s of each song, twice, then the whole clip at the answer. It uses the 30-second clips, so only songs that have one are used.`
+    : !onClips.length
     ? (here.some((p) => p.audio === 'deezer')
       ? '🎧 Everyone plays full songs (Spotify or Deezer), in sync.'
       : '🎧 Everyone plays full songs through Spotify, so any song in the mix can come up.')
@@ -851,25 +856,32 @@ function settingsCard(r, host) {
   const each = Math.floor(st.rounds / n);
   const split = st.rounds % n ? `${each}–${each + 1}` : `${each}`;
   const blendText = contributors.length
-    ? `Same number of songs for everyone: ${split} each out of ${st.rounds}, in random order${st.preferShared ? ', with a few songs you have in common first' : ''}.`
+    ? st.sharedOnly
+      ? `Only songs at least two of you have (in the lists you picked or anywhere in your libraries), ${split} each out of ${st.rounds} where there are enough.`
+      : `Same number of songs for everyone: ${split} each out of ${st.rounds}, in random order${st.preferShared ? ', with a few songs you have in common first' : ''}.`
     : 'Nobody has added music yet, so the game uses the Top Charts.';
 
   const extras = [
-    ['preferShared', 'A few songs in common first', 'Songs in common first'],
     ['charts', 'Mix in the Top Charts', 'Top Charts mixed in'],
     ['noRepeats', 'Avoid songs already played in this room', 'No repeats'],
   ];
+  // Songs at least two players have: saved for last (each player's own songs go first), a few first, or nothing else.
+  const common = st.sharedOnly ? 'only' : st.preferShared ? 'first' : 'mix';
+  const commonSeg = `<div class="seg" role="group" aria-label="Songs in common">${Object.entries(COMMON_LABEL).map(([o, text]) => `<button id="set-common-${o}" aria-pressed="${common === o}" class="${common === o ? 'on' : ''}" data-action="set-common" data-value="${o}">${text}</button>`).join('')}</div>`;
+  const extraOn = [common === 'only' ? 'Only songs in common' : common === 'first' ? 'Songs in common first' : null, ...extras.filter(([k]) => st[k]).map(([, , short]) => short)].filter(Boolean);
   const controls = host
     ? `<div class="settings">
         <div class="setting"><span>Songs</span><span class="rounds-pick">${seg('rounds', 'Number of songs', ROUND_OPTIONS)}${roundsBox(r, host)}</span></div>
         <div class="setting"><span>Time to answer</span>${seg('roundTime', 'Time to answer', TIME_OPTIONS, (o) => `${o}s`)}</div>
         <div class="setting"><span>Songs start</span>${seg('startAt', 'Where songs start', ['intro', 'middle', 'random'], (o) => START_LABEL[o])}</div>
-        <button class="fold ${S.moreOpts ? 'open' : ''}" data-action="more-opts" aria-expanded="${!!S.moreOpts}"><span><b>More options</b> · ${extras.filter(([k]) => st[k]).map(([, , short]) => short).join(', ') || 'common songs, Top Charts, no repeats'}</span></button>
-        ${S.moreOpts ? extras.map(([k, label]) => `<div class="setting"><span>${label}</span>${tog(k, label)}</div>`).join('') : ''}
+        <div class="setting"><span>Speed round <small class="muted">a few seconds, twice</small></span>${seg('speed', 'Speed round: seconds heard, twice', [0, 1, 3, 5], (o) => (o ? `${o}s` : 'Off'))}</div>
+        <button class="fold ${S.moreOpts ? 'open' : ''}" data-action="more-opts" aria-expanded="${!!S.moreOpts}"><span><b>More options</b> · ${extraOn.join(', ') || 'songs in common, Top Charts, no repeats'}</span></button>
+        ${S.moreOpts ? `<div class="setting"><span>Songs in common</span>${commonSeg}</div>${extras.map(([k, label]) => `<div class="setting"><span>${label}</span>${tog(k, label)}</div>`).join('')}` : ''}
       </div>`
     : `<div class="summary-line">
         <span>${plural(st.rounds, 'song')}</span><span>${st.roundTime} s to answer</span><span>${START_LABEL[st.startAt] || st.startAt}${st.startAt === 'random' ? ' start' : ''}</span>
-        ${extras.filter(([k]) => st[k]).map(([, , short]) => `<span>${short}</span>`).join('')}
+        ${st.speed ? `<span>⚡ Speed round ${st.speed} s ×2</span>` : ''}
+        ${extraOn.map((short) => `<span>${short}</span>`).join('')}
       </div>`;
 
   return `<section class="card glass settings-card">
@@ -1004,12 +1016,13 @@ function viewGame(fresh) {
           ${holdersLine(reveal.holders)}
         </div>
         <div class="save-row">${saveButton(t, g.index)}</div>
-      </div>`;
+      </div>
+      <div class="reactions" role="group" aria-label="React (everyone sees it)">${REACTIONS.map(([e, name]) => `<button type="button" class="react-btn" data-action="react" data-emoji="${e}" aria-label="${name}" title="${name}">${e}</button>`).join('')}</div>`;
   } else {
     top = `<div class="card glass stage">
         <div class="tt-slot tt-stage" data-turntable></div>
         <div class="stage-text">
-          <div class="label">${mine ? 'Locked in' : 'Listen'}</div>
+          <div class="label">${mine ? 'Locked in' : g.speed ? `⚡ Speed round · ${g.speed.ms / 1000} s × ${g.speed.plays}` : 'Listen'}</div>
           <h2>${mine ? 'See what the others picked…' : 'What’s playing?'}</h2>
           <p class="muted">${answeredCount ? `${answeredCount} of ${here.length} answered` : 'Pick the title. Faster right answers score more.'}</p>
         </div>
@@ -1730,6 +1743,51 @@ function clipTarget(g) {
   return (g.clipOffsetMs || 0) / 1000 + Math.max(0, now() - roundStart(g)) / 1000;
 }
 
+// ---- speed round: a few seconds of the clip, twice (silence in between), then the clip at the reveal ----
+let speedTimer = null;
+let speedRevealKey = null;
+
+/** In a speed round, should the clip be heard now, and from where? And when does that change next? */
+function speedWant(g) {
+  const { ms, plays, gapMs } = g.speed;
+  const off = (g.clipOffsetMs || 0) / 1000;
+  const start = roundStart(g);
+  const e = now() - start;
+  if (e < 0) return { on: false, t: off, next: start };
+  for (let i = 0; i < plays; i++) {
+    const a = i * (ms + gapMs);
+    if (e < a) return { on: false, t: off, next: start + a };
+    if (e < a + ms) return { on: true, t: off + (e - a) / 1000, next: start + a + ms };
+  }
+  return { on: false, t: off, next: null };
+}
+
+/** Play or pause the clip to match the speed round's timing, and come back at the next change. */
+function speedSync(key) {
+  clearTimeout(speedTimer);
+  const g = S.room?.state === 'playing' ? S.room.game : null;
+  // The clip starts at the announced time, which can come a moment before the "question" update.
+  if (!g?.speed || String(g.index) !== key || playingKey !== key || g.phase === 'reveal') return;
+  const w = speedWant(g);
+  if (w.on) {
+    try { if (Math.abs(audio.currentTime - w.t) > 0.06) audio.currentTime = w.t; } catch { /* not seekable yet */ }
+    if (audio.paused) audio.play().then(() => { if (audioEngineOk()) hideSoundPrompt(); }).catch(() => showSoundPrompt());
+  } else if (!audio.paused || Math.abs(audio.currentTime - w.t) > 0.06) {
+    audio.pause();
+    try { audio.currentTime = w.t; } catch { /* not seekable yet */ } // ready for the next time
+  }
+  if (w.next != null) speedTimer = setTimeout(() => speedSync(key), Math.max(0, w.next - now()));
+}
+
+/** The answer of a speed round: the clip plays on its own, from the start of the excerpt. */
+function speedReveal(g, key) {
+  if (speedRevealKey === key || playingKey !== key) return;
+  speedRevealKey = key;
+  clearTimeout(speedTimer);
+  try { audio.currentTime = (g.clipOffsetMs || 0) / 1000; } catch { /* not seekable */ }
+  audio.play().catch(() => {});
+}
+
 function playClip(g, key) {
   if (!g.audio || playingKey === key) return;
   clearTimeout(clipTimer);
@@ -1738,6 +1796,11 @@ function playClip(g, key) {
   preload.pause();
   playingKey = key;
   audio.volume = volume;
+  if (g.speed) {
+    if (audio.readyState >= 1) speedSync(key);
+    else audio.addEventListener('loadedmetadata', () => speedSync(key), { once: true });
+    return;
+  }
   const seek = () => {
     const t = clipTarget(g);
     try { if (t < 29 && Math.abs(audio.currentTime - t) > 0.05) audio.currentTime = t; } catch { /* not seekable yet */ }
@@ -1762,7 +1825,7 @@ function checkClip(key) {
 // jump to where it should be.
 setInterval(() => {
   const g = S.room?.state === 'playing' ? S.room.game : null;
-  if (!g || g.phase === 'reveal' || playingKey !== String(g.index)) return;
+  if (!g || g.speed || g.phase === 'reveal' || playingKey !== String(g.index)) return;
   if (audio.paused || audio.seeking || audio.readyState < 3 || now() < roundStart(g)) return;
   const want = clipTarget(g);
   if (want < (audio.duration || 30) - 1 && Math.abs(audio.currentTime - want) > 0.15) {
@@ -1779,8 +1842,9 @@ function syncAudio() {
     audio.pause();
     if (spKey !== null) spPause();
     if (dzKey !== null || dzPreparedKey !== null) ext('stop');
-    for (const t of [spTimer, spCheckTimer, clipTimer, checkTimer, dzTimer, dzCheckTimer]) clearTimeout(t);
+    for (const t of [spTimer, spCheckTimer, clipTimer, checkTimer, dzTimer, dzCheckTimer, speedTimer]) clearTimeout(t);
     playingKey = null;
+    speedRevealKey = null;
     preparedKey = null;
     spKey = null;
     dzKey = null;
@@ -1813,6 +1877,7 @@ function syncAudio() {
     else if (viaDeezer) dzPrepare(g, key); // joined during the round: load and start now
     else playClip(g, key);
   } else if (g.phase === 'reveal') {
+    if (g.speed) speedReveal(g, key);
     if (g.nextAudio) load(preload, g.nextAudio);
   }
 }
@@ -1822,7 +1887,10 @@ $soundPrompt.addEventListener('click', () => {
   activateSpotify();
   unlockAudio();
   const g = S.room?.state === 'playing' ? S.room.game : null;
-  if (playingKey !== null) {
+  if (playingKey !== null && g?.speed && g.phase !== 'reveal') {
+    hideSoundPrompt();
+    speedSync(playingKey); // asks again if the browser still blocks it
+  } else if (playingKey !== null) {
     if (g && String(g.index) === playingKey) {
       try { audio.currentTime = clipTarget(g); } catch { /* not seekable */ }
     }
@@ -2079,6 +2147,16 @@ const actions = {
     render(); document.getElementById(el.dataset.tab === 'join' ? 'code' : 'name')?.focus(); },
   'dz-help'() { S.dzHelp = !S.dzHelp; render(); },
   'more-opts'() { S.moreOpts = !S.moreOpts; render(); },
+  'set-common'(e, el) {
+    const v = el.dataset.value;
+    socket.emit('settings:set', { preferShared: v === 'first', sharedOnly: v === 'only' });
+  },
+  react(e, el) {
+    socket.emit('react', { emoji: el.dataset.emoji });
+    el.classList.remove('pop');
+    void el.offsetWidth; // restart the little bounce
+    el.classList.add('pop');
+  },
   'to-tracklist'() { document.getElementById('tracklist')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); },
 };
 
@@ -2264,6 +2342,22 @@ socket.on('room:state', (st) => {
 
 // The server measures our network delay (to be fair with answer times): answer at once.
 socket.on('net:ping', (ack) => { if (typeof ack === 'function') ack(); });
+
+// Reactions float up everyone's screen, in their own layer (re-renders don't touch them).
+const $react = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'react-root' }));
+$react.setAttribute('aria-hidden', 'true');
+socket.on('room:reaction', ({ from, emoji } = {}) => {
+  if (S.room?.state !== 'playing' || !REACTIONS.some(([e]) => e === emoji)) return;
+  const p = S.room.players.find((x) => x.id === from);
+  const el = document.createElement('div');
+  el.className = 'reaction-float';
+  el.style.left = `${8 + Math.random() * 84}%`;
+  el.style.setProperty('--drift', `${Math.round((Math.random() - 0.5) * 140)}px`);
+  el.style.setProperty('--c', p ? colorOf(p.id) : 'var(--lime)');
+  el.innerHTML = `<span class="e">${esc(emoji)}</span>${p ? `<span class="n">${esc(p.name)}</span>` : ''}`;
+  el.addEventListener('animationend', () => el.remove());
+  $react.append(el);
+});
 
 socket.on('connect', () => {
   syncClock();

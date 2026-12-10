@@ -1,12 +1,14 @@
 // One-click host: whoever runs this becomes the game server.
 //   1. installs dependencies on the first run
-//   2. opens a public https link for friends through a free Cloudflare quick tunnel
+//   2. asks: 1 = local link (only this computer), 2 = public link for friends anywhere
+//   3. for a public link, opens a free Cloudflare quick tunnel
 //      (downloads Cloudflare's `cloudflared` the first time if it isn't installed)
-//   3. starts the game server and opens it in your browser at http://127.0.0.1
+//   4. starts the game server and opens it in your browser at http://127.0.0.1
 //      (Spotify setup, if not done yet, happens there, once)
 //
-// Usage:  node scripts/launch.js           public link for friends anywhere
-//         node scripts/launch.js --local   only this computer (http://127.0.0.1:3000)
+// Usage:  node scripts/launch.js            asks (1 local / 2 public); public when nobody can answer
+//         node scripts/launch.js --local    only this computer (http://127.0.0.1:3000), no question
+//         node scripts/launch.js --public   public link for friends anywhere, no question
 // Earworm.exe is this same script, bundled with the server and the game's pages.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -14,7 +16,6 @@ import path from 'node:path';
 import { APP_DIR, DATA_DIR, IS_EXE } from '../lib/paths.js';
 
 const PORT = String(process.env.PORT || 3000);
-const LOCAL = process.argv.includes('--local');
 const NO_OPEN = process.argv.includes('--no-open');
 const isWin = process.platform === 'win32';
 const children = [];
@@ -177,6 +178,35 @@ function copy(text) {
   }
 }
 
+// ---------------------------------------------------------------- 3. which link?
+
+/** 1 = local link, 2 = public link: one key, no Enter. Flags skip the question. */
+function askLink(localUrl) {
+  if (process.argv.includes('--local')) return Promise.resolve('local');
+  if (process.argv.includes('--public')) return Promise.resolve('public');
+  if (!process.stdin.isTTY || !process.stdin.setRawMode) return Promise.resolve('public'); // started by another program: as before
+  say(bold('  Which link do you want?'));
+  say(`    ${lime(bold('1'))}  Local link    only this computer (${localUrl})`);
+  say(`    ${lime(bold('2'))}  Public link   friends join from anywhere (through Cloudflare)`);
+  process.stdout.write('\n  Press 1 or 2: ');
+  return new Promise((resolve) => {
+    process.stdin.setRawMode(true);
+    process.stdin.setEncoding('utf8');
+    process.stdin.resume();
+    const onKey = (key) => {
+      if (key === '\u0003') stopAll(0); // Ctrl+C (raw mode turns it into a key)
+      const choice = key === '1' ? 'local' : key === '2' ? 'public' : null;
+      if (!choice) return; // any other key: keep waiting
+      process.stdin.off('data', onKey);
+      process.stdin.setRawMode(false);
+      process.stdin.pause();
+      say(`${key}\n`);
+      resolve(choice);
+    };
+    process.stdin.on('data', onKey);
+  });
+}
+
 // ---------------------------------------------------------------- go
 
 async function main() {
@@ -184,7 +214,7 @@ say(lime(bold('\n  ◉ Earworm\n')));
 ensureDeps();
 const localUrl = `http://127.0.0.1:${PORT}`;
 let baseUrl = localUrl;
-if (!LOCAL) {
+if ((await askLink(localUrl)) === 'public') {
   try {
     say('Opening a public link…');
     baseUrl = await openTunnel(await ensureCloudflared());
@@ -212,7 +242,7 @@ say('');
 say(bold('  Your game is live.'));
 say(`    You play here:        ${lime(bold(localUrl))}   (opening in your browser)`);
 if (shared) say(`    Friends join here:    ${lime(bold(baseUrl))}`);
-else say('    Only this computer can open it (run without --local to invite friends).');
+else say('    Only this computer can open it (to invite friends, start Earworm again and press 2).');
 say('');
 if (!clientIdConfigured()) {
   say('  Spotify isn’t connected yet: your browser shows a one-time setup page.');

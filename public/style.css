@@ -739,3 +739,36 @@ body.panel-open { overflow: hidden; }
 
 /* A song Spotify can't play here: the game only uses it if it finds a clip or another version. */
 .song-row .unplayable { color: var(--coral); }
+
+/* ---------- reactions during the reveal ---------- */
+.reactions { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin: 10px 0 2px; }
+.react-btn {
+  width: 44px; height: 44px; border-radius: 999px; font-size: 1.35rem; line-height: 1; cursor: pointer;
+  background: var(--surface); border: 1px solid var(--line); color: inherit;
+  transition: transform .15s var(--spring), background .15s;
+}
+.react-btn:hover { transform: translateY(-2px) scale(1.08); background: var(--surface-2); }
+.react-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.react-btn.pop { animation: react-pop .35s var(--spring); }
+@keyframes react-pop { 40% { transform: scale(1.25); } }
+#react-root { position: fixed; inset: 0; pointer-events: none; z-index: 60; overflow: hidden; }
+.reaction-float {
+  position: absolute; bottom: -12px; display: flex; flex-direction: column; align-items: center;
+  animation: react-rise 2.6s var(--ease) forwards;
+}
+.reaction-float .e { font-size: 2.4rem; line-height: 1; filter: drop-shadow(0 4px 10px rgba(0, 0, 0, .35)); }
+.reaction-float .n {
+  margin-top: 3px; padding: 3px 8px; border-radius: 999px; background: rgba(20, 14, 30, .75);
+  color: var(--c); font: 600 .72rem/1 var(--body); white-space: nowrap;
+}
+@keyframes react-rise {
+  0% { transform: translate(-50%, 0) scale(.6); opacity: 0; }
+  12% { transform: translate(-50%, -12vh) scale(1.1); opacity: 1; }
+  100% { transform: translate(calc(-50% + var(--drift)), -72vh) scale(1); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .reaction-float { bottom: 18vh; animation: react-fade 1.8s ease forwards; }
+  .react-btn.pop { animation: none; }
+}
+@keyframes react-fade { 0% { opacity: 0; transform: translateX(-50%); } 15%, 80% { opacity: 1; transform: translateX(-50%); } 100% { opacity: 0; transform: translateX(-50%); } }
+.setting small.muted { display: block; font-weight: 400; font-size: .75rem; }

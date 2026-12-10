@@ -11,6 +11,9 @@ A multiplayer guess-the-song game. Everyone brings their music (Spotify, Deezer,
 - **Leave songs out:** open any of your lists (**Songs**) and untick the songs you don't want in the game.
 - **Fair blend:** every player gets the same number of rounds (10 rounds, 2 players → 5 each), drawn at random and mixed.
 - **Tricky choices:** the wrong answers come from the same album or artist.
+- **Speed round (option):** hear only 1, 3 or 5 seconds of each song, twice, then the whole clip at the answer.
+- **Only songs in common (option):** a game made only of songs at least two players have.
+- **Reactions:** send an emoji during the answer; it floats up everyone's screen.
 
 ## Play (Windows)
 
@@ -18,8 +21,9 @@ A multiplayer guess-the-song game. Everyone brings their music (Spotify, Deezer,
 
 1. Download **Earworm.exe**, a single file of about 90 MB. Nothing else to install.
 2. Double-click it.
+3. Press **1** for a local link (only your computer) or **2** for a public link your friends can join from anywhere.
 
-Windows may say "Windows protected your PC", because the exe isn't signed. Click **More info → Run anyway**. The first launch downloads Cloudflare's free tunnel tool, which takes a minute. The game keeps its settings in `%LOCALAPPDATA%\Earworm`.
+Windows may say "Windows protected your PC", because the exe isn't signed. Click **More info → Run anyway**. The first public link downloads Cloudflare's free tunnel tool, which takes a minute. The game keeps its settings in `%LOCALAPPDATA%\Earworm`.
 
 To make the exe yourself (from the source, with Node.js installed): `npm install`, then `npm run build:exe`. The result is in `dist\Earworm.exe`.
 
@@ -29,7 +33,7 @@ To make the exe yourself (from the source, with Node.js installed): `npm install
 2. Download this repository (green **Code** button → **Download ZIP**, then unzip it, or `git clone`).
 3. Double-click **`Start Earworm.cmd`**.
 
-The first launch installs what the game needs and downloads Cloudflare's free tunnel tool. That takes a minute.
+The first launch installs what the game needs. It asks the same question (1 local, 2 public); the first public link downloads Cloudflare's free tunnel tool, which takes a minute.
 
 ### Then
 
@@ -40,7 +44,7 @@ The window then shows two links:
 
 Keep the window open while you play. Close it, or press Ctrl+C, to stop.
 
-macOS / Linux: run `./start.sh`. Add `--local` to play only on this computer.
+macOS / Linux: run `./start.sh`. It asks the same question; add `--local` or `--public` to skip it.
 
 ## Spotify setup (once)
 
