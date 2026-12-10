@@ -15,7 +15,7 @@ import { normalizeSpotifyTrack, trackKey, cleanTitle, extractTrackIds, shuffle }
 import { SpotifyClient, spotifyPause, tokenHooks } from '../lib/spotify.js';
 import { createRememberStore } from '../lib/remember.js';
 import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly } from '../lib/deezer.js';
-import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS, bestOf, localTrack } from '../lib/room.js';
+import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS, bestOf, localTrack, publicTrack } from '../lib/room.js';
 import { createLocalStore, cleanLocalSong, kindOf } from '../lib/localsongs.js';
 import { fromFileName, readTags } from '../public/localfiles.js';
 import { isJapanese, romanizeKana, toEnglish, romanizeTitle } from '../lib/names.js';
@@ -87,7 +87,7 @@ await test('looks pasted songs up one by one when the batch endpoint is refused'
   client.get = async (url) => {
     calls.push(url);
     if (url.startsWith('/tracks?')) throw Object.assign(new Error('403'), { status: 403 });
-    const id = url.split('/').pop();
+    const id = url.split('?')[0].split('/').pop();
     if (id === 'B'.repeat(22)) throw Object.assign(new Error('404'), { status: 404 });
     return { type: 'track', id, name: `Song ${id[0]}`, artists: [{ name: 'Band' }], album: { name: 'LP', images: [] } };
   };
@@ -1098,7 +1098,7 @@ await test('a player’s songs from files: added once, in the game with their ow
   room.destroy();
 });
 
-await test('No repeats: a player whose songs were all played hands their rounds to the others (files, small lists)', async () => {
+await test('No repeats: everyone keeps their rounds; a player out of new songs gets their whole list again, reshuffled', async () => {
   const big = Array.from({ length: 300 }, (_, i) => T(`Big song ${i}`, `Big artist ${i}`, { spotifyId: `big${i}`.padEnd(22, 'x') }));
   const room = new Room('NORE', { emit: () => {}, spotifyFor: () => ({ playlistTracks: async () => big, searchTrack: async () => null }), deezer: { ...DEEZER_NONE } });
   room.join({ id: 'h', name: 'Host', spotify: true }, 'h');
@@ -1108,24 +1108,48 @@ await test('No repeats: a player whose songs were all played hands their rounds 
   room.setSources('h', { liked: false, playlists: [{ id: 'p', name: 'P', total: 300 }] });
   room.addLocal('g', Array.from({ length: 12 }, (_, i) => ({ clip: String(i % 10).repeat(32), cover: null, title: `File song ${i}`, artist: `File band ${i}` })));
   room.setSettings('h', { rounds: 10 });
-  const heard = [];
-  const counts = [];
-  for (let game = 0; game < 4; game++) {
+  const games = [];
+  for (let game = 0; game < 5; game++) {
     await room.start('h');
     assert.equal(room.state, 'playing', room.notice || '');
-    assert.equal(room.game.rounds.length, 10, 'the game stays full length');
+    assert.equal(room.game.rounds.length, 10);
     const files = room.game.rounds.filter((r) => r.track.local).map((r) => r.track.title);
-    counts.push(files.length);
-    heard.push(...files);
-    if (game === 3) assert.ok(room.game.warnings.some((w) => /All of Filer’s songs were played already/.test(w)), room.game.warnings.join(' | '));
+    assert.equal(files.length, 5, 'their 5 rounds, every game');
+    assert.equal(new Set(files).size, 5, 'never twice in one game');
+    games.push(files);
     room.state = 'lobby';
   }
-  assert.deepEqual(counts, [5, 5, 2, 0], 'their 12 songs, then their rounds go to the host');
-  assert.equal(new Set(heard).size, heard.length, 'no song from files twice');
-  // With No repeats off, they're back in every game.
-  room.setSettings('h', { noRepeats: false });
-  await room.start('h');
-  assert.equal(room.game.rounds.filter((r) => r.track.local).length, 5);
+  assert.ok(new Set([...games[0], ...games[1]]).size === 10, 'games 1-2: 10 different songs');
+  const count = new Map();
+  for (const x of games.flat()) count.set(x, (count.get(x) || 0) + 1);
+  assert.equal(count.size, 12, 'all 12 came up');
+  const n = [...count.values()];
+  assert.ok(Math.max(...n) - Math.min(...n) <= 1, `each comes back once before any comes back twice: ${n}`);
+  room.destroy();
+});
+
+await test('No repeats with only songs from files: once all were played, they come back in turn (least played first)', async () => {
+  const room = new Room('CYCL', { emit: () => {}, spotifyFor: () => null, deezer: { ...DEEZER_NONE } });
+  room.join({ id: 'h', name: 'H', spotify: false }, 'h');
+  room.join({ id: 'g', name: 'G', spotify: false }, 'g');
+  const files = (who, n) => Array.from({ length: n }, (_, i) => ({ clip: String(i % 10).repeat(32), cover: null, title: `${who} song ${i}`, artist: `${who} band ${i}` }));
+  room.addLocal('h', files('H', 7));
+  room.addLocal('g', files('G', 6));
+  room.setSettings('h', { rounds: 10 });
+  const count = new Map();
+  for (let game = 0; game < 6; game++) {
+    await room.start('h');
+    assert.equal(room.state, 'playing', room.notice || '');
+    const titles = room.game.rounds.map((r) => r.track.title);
+    assert.equal(titles.length, 10);
+    assert.equal(new Set(titles).size, 10, 'never twice in one game');
+    for (const x of titles) count.set(x, (count.get(x) || 0) + 1);
+    room.state = 'lobby';
+  }
+  for (const who of ['H', 'G']) {
+    const n = [...count].filter(([k]) => k.startsWith(who)).map(([, v]) => v);
+    assert.ok(Math.max(...n) - Math.min(...n) <= 1, `${who}'s songs come back evenly: ${n}`);
+  }
   room.destroy();
 });
 
@@ -1182,10 +1206,44 @@ await test('a Spotify list, page by page, in order (playlist or Liked Songs)', a
   const p1 = await client.listPage('p1', 0);
   assert.deepEqual([p1.songs.length, p1.next, p1.total], [50, 50, 120]);
   assert.equal(p1.songs[0].title, 'Song 0');
-  assert.ok(asked.includes('/playlists/p1/tracks?limit=50&offset=0'), 'falls back to /tracks');
+  assert.ok(asked.includes('/playlists/p1/tracks?limit=50&offset=0&market=from_token'), 'falls back to /tracks');
   const last = await client.listPage('liked', 100);
   assert.deepEqual([last.songs.length, last.next], [20, null]);
-  assert.equal(asked.at(-1), '/me/tracks?limit=50&offset=100');
+  assert.equal(asked.at(-1), '/me/tracks?limit=50&offset=100&market=from_token');
+});
+
+await test('greyed-out Spotify songs (not playable here) never play as full songs, unless another version is found', async () => {
+  // What Spotify says, read with market=from_token
+  const raw = (i, playable) => ({ type: 'track', id: `gal${i}`.padEnd(22, 'x'), name: `Galaxy ${i}`, artists: [{ name: `Band ${i}` }], album: { name: 'G', images: [] }, duration_ms: 1000, is_playable: playable });
+  assert.equal(normalizeSpotifyTrack(raw(1, false)).unplayable, true);
+  assert.equal(normalizeSpotifyTrack({ ...raw(2, true), is_playable: undefined, restrictions: { reason: 'market' } }).unplayable, true);
+  assert.equal(normalizeSpotifyTrack(raw(3, true)).unplayable, undefined);
+  const songs = Array.from({ length: 30 }, (_, i) => normalizeSpotifyTrack(raw(i, i >= 20)));
+  const searched = [];
+  const client = () => ({
+    playlistTracks: async () => songs,
+    // Only "Galaxy 5" has another version that plays.
+    searchTrack: async (x) => { searched.push(x.title); return x.title === 'Galaxy 5' ? { spotifyId: 'other5'.padEnd(22, 'y'), durationMs: 1000 } : null; },
+  });
+  const room = new Room('GREY', { emit: () => {}, spotifyFor: client, deezer: { ...DEEZER_NONE } });
+  room.join({ id: 'h', name: 'H', spotify: true }, 'h');
+  room.setAudio('h', 'spotify');
+  room.setSources('h', { liked: false, playlists: [{ id: 'p', name: 'P', total: 30 }] });
+  room.setSettings('h', { rounds: 11, noRepeats: false });
+  for (let game = 0; game < 3; game++) {
+    await room.start('h');
+    assert.equal(room.state, 'playing', room.notice || '');
+    const titles = room.game.rounds.map((r) => r.track.title);
+    assert.equal(titles.length, 11, 'the 10 playable songs + the one found elsewhere');
+    for (const r of room.game.rounds) {
+      const n = Number(r.track.title.split(' ')[1]);
+      assert.ok(n >= 20 || n === 5, `${r.track.title} can't be played`);
+      if (n === 5) assert.equal(publicTrack(r.track).spotifyId, 'other5'.padEnd(22, 'y'), 'the version that plays');
+    }
+    room.state = 'lobby';
+  }
+  assert.equal(publicTrack(songs[0]).spotifyId, null, 'a greyed-out id is never sent to play');
+  room.destroy();
 });
 
 await test('songs from files: Remove all, back from memory, and “who has it”', () => {

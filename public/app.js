@@ -684,7 +684,7 @@ function panelRows(P) {
     const out = songOut(P, t);
     return `<li><button type="button" role="checkbox" aria-checked="${!out}" class="song-row ${out ? 'out' : ''}" data-action="toggle-song" data-key="${esc(t.key)}">
       ${t.image ? `<img class="cover" src="${esc(t.image)}" alt="" loading="lazy">` : '<span class="cover" aria-hidden="true">♫</span>'}
-      <span class="meta"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}</span></span>
+      <span class="meta"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}${t.unplayable ? ' · <span class="unplayable">greyed out on Spotify</span>' : ''}</span></span>
       <span class="check" aria-hidden="true"></span>
     </button></li>`;
   }).join('');

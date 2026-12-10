@@ -357,7 +357,7 @@ app.get('/api/list-songs', async (req, res) => {
     } else return res.status(400).json({ error: 'Unknown list.' });
     res.json({
       ...page,
-      songs: page.songs.map((t) => ({ key: t.key, title: t.title, artist: t.artists.join(', '), image: t.image || null, out: room.isExcluded(s.playerId, t.key) })),
+      songs: page.songs.map((t) => ({ key: t.key, title: t.title, artist: t.artists.join(', '), image: t.image || null, out: room.isExcluded(s.playerId, t.key), ...(t.unplayable ? { unplayable: true } : {}) })),
     });
   } catch (e) {
     // 424, not 5xx: the tunnel replaces 5xx answers with its own error page.

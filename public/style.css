@@ -736,3 +736,6 @@ body.panel-open { overflow: hidden; }
 @media (max-width: 560px) {
   .panel { top: auto; bottom: 0; left: 0; transform: none; width: 100vw; max-height: 88dvh; border-radius: 20px 20px 0 0; }
 }
+
+/* A song Spotify can't play here: the game only uses it if it finds a clip or another version. */
+.song-row .unplayable { color: var(--coral); }
