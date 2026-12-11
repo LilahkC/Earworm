@@ -576,6 +576,7 @@ io.on('connection', (socket) => {
     ack(await room.likeTrack(s.playerId, Number(index), like !== false));
   });
   socket.on('game:lobby', () => room?.backToLobby(s.playerId));
+  socket.on('night:end', () => room?.endNight(s.playerId));
   socket.on('disconnect', () => {
     clearInterval(lagTimer);
     leaveCurrent(false);

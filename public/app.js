@@ -376,6 +376,71 @@ function playerState(p, r) {
   return '<span class="state">Not ready</span>';
 }
 
+// ---- tonight's scoreboard: every game's points add up until the host ends the night ----
+
+function nightBoard(standings) {
+  // Same points and wins: same place (a tie at the top is two crowns).
+  const ranks = [];
+  standings.forEach((t, i) => {
+    const prev = standings[i - 1];
+    ranks.push(prev && prev.points === t.points && prev.wins === t.wins ? ranks[i - 1] : i + 1);
+  });
+  return `<ol class="night-list">${standings.map((t, i) => `
+    <li class="night-row ${t.id === S.room?.you ? 'me' : ''} ${t.here === false ? 'gone' : ''}" style="--pc:${colorOf(t.id)}">
+      <span class="nr">${ranks[i] === 1 ? '<span aria-label="First">👑</span>' : ranks[i]}</span>${avatar(t, 'sm')}
+      <span class="nn">${esc(t.name)}<small class="muted">${[t.wins ? `🏆 ${plural(t.wins, 'win')}` : '', plural(t.games, 'game')].filter(Boolean).join(' · ')}</small></span>
+      <span class="np">${fmt(t.points)}<small class="muted"> pts</small></span>
+    </li>`).join('')}</ol>`;
+}
+
+/** Host only: ends the night (asks once more first: it starts the scoreboard again from zero). */
+function endNightButton() {
+  if (!isHost() || !S.room?.night) return '';
+  return `<button class="btn btn-small night-end ${S.confirmNight ? 'confirm' : ''}" data-action="end-night">${S.confirmNight ? 'Sure? Click again to crown the champion' : '👑 End the night'}</button>`;
+}
+
+function nightCard(r) {
+  if (!r.night) return '';
+  return `<section class="night" aria-label="Tonight’s scoreboard">
+    <div class="row"><h2 class="h3">Tonight</h2><span class="spacer"></span><span class="small muted">${plural(r.night.games, 'game')}, points added up</span></div>
+    ${nightBoard(r.night.standings)}
+    ${endNightButton()}
+  </section>`;
+}
+
+// The champion, shown to everyone once when the host ends the night, in its own layer.
+const $night = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'night-root' }));
+function renderNightResult() {
+  const res = S.room?.nightResult;
+  const key = res && `${S.room.code}:${res.id}`;
+  if (key && !S.nightSeen?.has(key) && !S.nightOpen) {
+    (S.nightSeen ||= new Set()).add(key);
+    // Joined after the night ended: nothing to celebrate.
+    if (S.nightJoinedAt && S.nightJoinedAt === key) return;
+    S.nightOpen = res;
+    const top = res.standings[0];
+    const champs = res.standings.filter((t) => t.points === top.points && t.wins === top.wins);
+    $night.innerHTML = `<div class="panel-backdrop" data-action="close-night"></div>
+      <section class="panel night-panel" role="dialog" aria-modal="true" aria-labelledby="night-title">
+        <div class="label">${champs.length > 1 ? 'Champions of the night' : 'Champion of the night'} · ${plural(res.games, 'game')}</div>
+        <div class="champs">${champs.map((c) => `<div class="champ" style="--pc:${colorOf(c.id)}"><span class="crown" aria-hidden="true">👑</span>${avatar(c)}
+          <h2 id="night-title">${esc(c.name)}${c.id === S.room.you ? ' <span class="badge you">You</span>' : ''}</h2>
+          <p class="muted">${fmt(c.points)} points · won ${c.wins} of ${plural(c.games, 'game')}</p></div>`).join('')}</div>
+        ${nightBoard(res.standings)}
+        <footer class="row"><span class="spacer"></span><button class="btn btn-primary" id="night-close" data-action="close-night">Close</button></footer>
+      </section>`;
+    document.body.classList.add('panel-open');
+    document.getElementById('night-close')?.focus();
+    confetti({ rain: true, count: 220 });
+    announce(`The night is over. ${champs.map((c) => c.name).join(' and ')} ${champs.length > 1 ? 'are' : 'is'} the champion${champs.length > 1 ? 's' : ''} with ${top.points} points.`);
+  }
+}
+function closeNightResult() {
+  S.nightOpen = null;
+  $night.innerHTML = '';
+  if (!S.panel) document.body.classList.remove('panel-open');
+}
+
 function viewLobby() {
   const r = S.room;
   const me = myPlayer();
@@ -409,6 +474,7 @@ function viewLobby() {
           </li>`).join('')}
       </ul>
       <button class="btn btn-small invite-btn" data-action="copy-link">Copy invite link</button>
+      ${nightCard(r)}
     </aside>
     <div class="lobby-main">
       ${musicCard(me)}
@@ -827,8 +893,6 @@ function submitRounds(text) {
 
 const START_LABEL = { intro: 'From the start', middle: 'Mid-song', random: 'Random' };
 const COMMON_LABEL = { mix: 'Saved for last', first: 'A few first', only: 'Only those' };
-// Same list as the server's (lib/room.js REACTIONS), with names for screen readers.
-const REACTIONS = [['🔥', 'Fire'], ['😂', 'Laughing'], ['😮', 'Surprised'], ['😭', 'Crying'], ['👏', 'Applause'], ['💀', 'Dead'], ['🤯', 'Mind blown'], ['❤️', 'Love']];
 
 /** Step 2: the game settings (the host changes them; the others see a summary), and the blend. */
 function settingsCard(r, host) {
@@ -1017,7 +1081,7 @@ function viewGame(fresh) {
         </div>
         <div class="save-row">${saveButton(t, g.index)}</div>
       </div>
-      <div class="reactions" role="group" aria-label="React (everyone sees it)">${REACTIONS.map(([e, name]) => `<button type="button" class="react-btn" data-action="react" data-emoji="${e}" aria-label="${name}" title="${name}">${e}</button>`).join('')}</div>`;
+      <div class="reactions" role="group" aria-label="React (everyone sees it)">${(g.reactions || []).map(([e, name]) => `<button type="button" class="react-btn" data-action="react" data-emoji="${e}" aria-label="${name}" title="${name}">${e}</button>`).join('')}</div>`;
   } else {
     top = `<div class="card glass stage">
         <div class="tt-slot tt-stage" data-turntable></div>
@@ -1104,7 +1168,10 @@ function viewFinal(fresh) {
   ${bestOfView(r.final.bestOf, fresh)}
   ${mixNotice(r)}
   <div class="final-grid">
-    <section class="card glass"><h2 class="h3">Final standings</h2>${ranking(r.players)}</section>
+    <section class="card glass"><h2 class="h3">Final standings</h2>${ranking(r.players)}
+      ${r.night?.games >= 2 ? `<div class="night night-final"><div class="row"><h2 class="h3">Tonight</h2><span class="spacer"></span><span class="small muted">${plural(r.night.games, 'game')}, points added up</span></div>${nightBoard(r.night.standings)}</div>` : ''}
+      ${r.night ? endNightButton() : ''}
+    </section>
     <section class="card glass" id="tracklist"><h2 class="h3">Tracklist</h2>
       <p class="muted small" style="margin:6px 0 0">Liked one? Open it in Spotify.</p>
       <ul class="track-grid">${r.final.tracks.map((t, i) => `
@@ -2147,6 +2214,19 @@ const actions = {
     render(); document.getElementById(el.dataset.tab === 'join' ? 'code' : 'name')?.focus(); },
   'dz-help'() { S.dzHelp = !S.dzHelp; render(); },
   'more-opts'() { S.moreOpts = !S.moreOpts; render(); },
+  'end-night'() {
+    if (!S.confirmNight) {
+      S.confirmNight = true;
+      clearTimeout(S.confirmNightTimer);
+      S.confirmNightTimer = setTimeout(() => { S.confirmNight = false; render(); }, 5000);
+      render();
+      return;
+    }
+    S.confirmNight = false;
+    clearTimeout(S.confirmNightTimer);
+    socket.emit('night:end');
+  },
+  'close-night'() { closeNightResult(); },
   'set-common'(e, el) {
     const v = el.dataset.value;
     socket.emit('settings:set', { preferShared: v === 'first', sharedOnly: v === 'only' });
@@ -2296,6 +2376,7 @@ document.addEventListener('drop', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
+  if (S.nightOpen && e.key === 'Escape') { closeNightResult(); return; }
   if (S.panel && e.key === 'Escape') { closeList(); return; }
   // A key press also counts as permission to play sound.
   ensureAudioGraph();
@@ -2333,11 +2414,14 @@ socket.on('room:state', (st) => {
   const prev = S.room;
   // Clips from players' files come as paths on this game ("/media/…"): compared with audio.src later.
   if (st.game) for (const k of ['audio', 'nextAudio']) if (st.game[k]) st.game[k] = new URL(st.game[k], location.href).href;
+  // Joining a room whose night already ended: its champion isn't news to us.
+  if (st.nightResult && prev?.code !== st.code) S.nightJoinedAt = `${st.code}:${st.nightResult.id}`;
   S.room = st;
   announceChanges(prev, st);
   syncAudio();
   render();
   onTransition(prev, st);
+  renderNightResult();
 });
 
 // The server measures our network delay (to be fair with answer times): answer at once.
@@ -2347,7 +2431,7 @@ socket.on('net:ping', (ack) => { if (typeof ack === 'function') ack(); });
 const $react = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'react-root' }));
 $react.setAttribute('aria-hidden', 'true');
 socket.on('room:reaction', ({ from, emoji } = {}) => {
-  if (S.room?.state !== 'playing' || !REACTIONS.some(([e]) => e === emoji)) return;
+  if (S.room?.state !== 'playing' || !S.room.game?.reactions?.some(([e]) => e === emoji)) return;
   const p = S.room.players.find((x) => x.id === from);
   const el = document.createElement('div');
   el.className = 'reaction-float';

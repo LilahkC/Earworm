@@ -15,7 +15,7 @@ import { normalizeSpotifyTrack, trackKey, cleanTitle, extractTrackIds, shuffle }
 import { SpotifyClient, spotifyPause, tokenHooks } from '../lib/spotify.js';
 import { createRememberStore } from '../lib/remember.js';
 import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly } from '../lib/deezer.js';
-import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS, bestOf, localTrack, publicTrack, REACTIONS } from '../lib/room.js';
+import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS, bestOf, localTrack, publicTrack, REACTION_POOL, REACTIONS_SHOWN } from '../lib/room.js';
 import { LibraryIndex } from '../lib/libindex.js';
 import { createLocalStore, cleanLocalSong, kindOf } from '../lib/localsongs.js';
 import { fromFileName, readTags } from '../public/localfiles.js';
@@ -1231,13 +1231,72 @@ await test('reactions: during the reveal only, to everyone at once, as many as p
   room.game.phase = 'question';
   room.reveal();
   assert.equal(room.react('g', '🍕'), false, 'only the emojis on offer');
-  assert.equal(room.react('g', REACTIONS[0]), true);
+  const offered = room.view('g').game.reactions.map(([e]) => e);
+  assert.equal(offered.length, REACTIONS_SHOWN);
+  assert.ok(offered.every((e) => REACTION_POOL.some(([x]) => x === e)), 'picked from the pool');
+  const notNow = REACTION_POOL.map(([e]) => e).find((e) => !offered.includes(e));
+  assert.equal(room.react('g', notNow), false, 'only the ones offered this time');
+  assert.equal(room.react('g', offered[0]), true);
   assert.deepEqual(sent.map(([sid]) => sid).sort(), ['sock-g', 'sock-h'], 'everyone sees it');
-  assert.deepEqual(sent[0][1], { from: 'g', emoji: REACTIONS[0] });
+  assert.deepEqual(sent[0][1], { from: 'g', emoji: offered[0] });
   let ok = 0;
-  for (let i = 0; i < 100; i++) ok += room.react('g', '😂') ? 1 : 0;
+  for (let i = 0; i < 100; i++) ok += room.react('g', offered[1]) ? 1 : 0;
   assert.equal(ok, 100, 'no limit');
-  assert.equal(room.react('h', '👏'), true, 'others still can');
+  assert.equal(room.react('h', offered[2]), true, 'others still can');
+  // Every reveal: new ones, at random, the same for everyone.
+  const sets = new Set();
+  for (let i = 0; i < 6; i++) {
+    room.game.phase = 'question';
+    room.reveal();
+    const mine = room.view('h').game.reactions;
+    assert.deepEqual(room.view('g').game.reactions, mine, 'the same for everyone');
+    assert.equal(new Set(mine.map(([e]) => e)).size, REACTIONS_SHOWN, 'no emoji twice');
+    sets.add(mine.map(([e]) => e).join(''));
+  }
+  assert.ok(sets.size > 1, 'they change from one reveal to the next');
+  room.destroy();
+});
+
+await test('tonight’s scoreboard: points add up over the games, until the host ends the night', async () => {
+  const room = new Room('NITE', { emit: () => {}, spotifyFor: () => null, deezer: { ...DEEZER_NONE } });
+  room.join({ id: 'h', name: 'Host', spotify: false }, 'h');
+  room.join({ id: 'g', name: 'Guest', spotify: false }, 'g');
+  assert.equal(room.view('h').night, null, 'nothing before the first game');
+  // Play a "game" by hand: the scores at the end are what counts.
+  const play = (scores) => {
+    room.state = 'playing';
+    room.game = { rounds: [], index: 0 };
+    for (const [id, s] of Object.entries(scores)) room.players.get(id).score = s;
+    room.finish();
+    room.finish(); // counted once, even if the end comes twice
+    room.backToLobby('h');
+  };
+  play({ h: 3000, g: 2500 });
+  play({ h: 1000, g: 4000 });
+  room.join({ id: 'l', name: 'Late', spotify: false }, 'l'); // joins for the third game
+  play({ h: 2000, g: 2000, l: 900 });
+  const night = room.view('g').night;
+  assert.equal(night.games, 3);
+  assert.deepEqual(night.standings.map((x) => [x.name, x.points, x.wins, x.games]), [
+    ['Guest', 8500, 2, 3],
+    ['Host', 6000, 2, 3], // a tie at the top is a win for both
+    ['Late', 900, 0, 1],
+  ]);
+  assert.equal(room.endNight('g'), false, 'only the host ends the night');
+  room.state = 'playing';
+  assert.equal(room.endNight('h'), false, 'not during a game');
+  room.state = 'lobby';
+  room.leave?.('l');
+  assert.equal(room.endNight('h'), true);
+  const v = room.view('g');
+  assert.equal(v.night, null, 'a new night starts from zero');
+  assert.equal(v.nightResult.id, 1);
+  assert.equal(v.nightResult.games, 3);
+  assert.equal(v.nightResult.standings[0].name, 'Guest', 'the champion');
+  assert.equal(room.endNight('h'), false, 'nothing to end before another game');
+  play({ h: 100, g: 0 });
+  assert.equal(room.view('h').night.games, 1);
+  assert.equal(room.view('h').night.standings[1].wins, 0, 'no win for 0 points');
   room.destroy();
 });
 

@@ -14,6 +14,7 @@ A multiplayer guess-the-song game. Everyone brings their music (Spotify, Deezer,
 - **Speed round (option):** hear only 1, 3 or 5 seconds of each song, twice, then the whole clip at the answer.
 - **Only songs in common (option):** a game made only of songs at least two players have.
 - **Reactions:** send an emoji during the answer; it floats up everyone's screen.
+- **Tonight's scoreboard:** points add up over every game played in the room; the host ends the night to crown the champion.
 
 ## Play (Windows)
 
