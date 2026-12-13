@@ -441,6 +441,7 @@ io.on('connection', (socket) => {
     room = r;
     s.roomCode = r.code;
     r.join(playerInfo(s), socket.id);
+    socket.emit('chat:history', r.chatLog); // the conversation so far
     if (!s.spotify) remember.set(s.rememberId, 'name', s.name); // a guest's name, for next time
     r.restoreDeezer(s.playerId, s.savedDeezer); // their Deezer music, as they left it
     r.restoreExcluded(s.playerId, s.savedExcluded); // the songs they left out
@@ -568,6 +569,7 @@ io.on('connection', (socket) => {
   socket.on('ready:set', ({ ready } = {}) => room?.setReady(s.playerId, ready));
   socket.on('answer', ({ choiceId } = {}) => room?.answer(s.playerId, choiceId, oneWayLag()));
   socket.on('react', ({ emoji } = {}) => room?.react(s.playerId, String(emoji || '')));
+  socket.on('chat:say', ({ text } = {}) => room?.say(s.playerId, text));
   // Clock sync: browsers measure round trips to know the server's time to a few ms.
   socket.on('time:ping', (ack) => typeof ack === 'function' && ack(Date.now()));
   socket.on('track:like', async ({ index, like = true } = {}, ack) => {

@@ -456,6 +456,7 @@ function viewLobby() {
   ${pauseBanner(r)}
   <h1 class="sr-only">Room ${esc(r.code)}: lobby</h1>
   <div class="lobby">
+    <div class="lobby-side">
     <aside class="card glass players-card">
       <div class="row"><h2 class="h3">Players</h2><span class="spacer"></span>
         <span class="small muted">${others.length ? `${readyCount} of ${others.length} ready` : 'Just you so far'}</span></div>
@@ -476,6 +477,8 @@ function viewLobby() {
       <button class="btn btn-small invite-btn" data-action="copy-link">Copy invite link</button>
       ${nightCard(r)}
     </aside>
+    <section class="card glass chat-card" aria-label="Chat"><div id="chat-slot"></div></section>
+    </div>
     <div class="lobby-main">
       ${musicCard(me)}
       ${settingsCard(r, host)}
@@ -896,7 +899,8 @@ const COMMON_LABEL = { mix: 'Saved for last', first: 'A few first', only: 'Only 
 
 /** Step 2: the game settings (the host changes them; the others see a summary), and the blend. */
 function settingsCard(r, host) {
-  const contributors = r.players.filter(hasMusic);
+  // Players still reconnecting don't bring songs to the next game.
+  const contributors = r.players.filter((p) => p.connected && hasMusic(p));
   const parts = contributors.map((p) => ({ id: p.id, name: p.name, n: p.estimate }));
   const useCharts = r.settings.charts || !contributors.length;
   if (useCharts) parts.push({ id: 'charts', name: 'Top Charts', n: 100 });
@@ -928,6 +932,7 @@ function settingsCard(r, host) {
   const extras = [
     ['charts', 'Mix in the Top Charts', 'Top Charts mixed in'],
     ['noRepeats', 'Avoid songs already played in this room', 'No repeats'],
+    ['translate', 'Japanese songs in romaji, artists’ names in English', 'Japanese translated'],
   ];
   // Songs at least two players have: saved for last (each player's own songs go first), a few first, or nothing else.
   const common = st.sharedOnly ? 'only' : st.preferShared ? 'first' : 'mix';
@@ -939,7 +944,7 @@ function settingsCard(r, host) {
         <div class="setting"><span>Time to answer</span>${seg('roundTime', 'Time to answer', TIME_OPTIONS, (o) => `${o}s`)}</div>
         <div class="setting"><span>Songs start</span>${seg('startAt', 'Where songs start', ['intro', 'middle', 'random'], (o) => START_LABEL[o])}</div>
         <div class="setting"><span>Speed round <small class="muted">a few seconds, twice</small></span>${seg('speed', 'Speed round: seconds heard, twice', [0, 1, 3, 5], (o) => (o ? `${o}s` : 'Off'))}</div>
-        <button class="fold ${S.moreOpts ? 'open' : ''}" data-action="more-opts" aria-expanded="${!!S.moreOpts}"><span><b>More options</b> · ${extraOn.join(', ') || 'songs in common, Top Charts, no repeats'}</span></button>
+        <button class="fold ${S.moreOpts ? 'open' : ''}" data-action="more-opts" aria-expanded="${!!S.moreOpts}"><span><b>More options</b> · ${extraOn.join(', ') || 'songs in common, Top Charts, no repeats, Japanese'}</span></button>
         ${S.moreOpts ? `<div class="setting"><span>Songs in common</span>${commonSeg}</div>${extras.map(([k, label]) => `<div class="setting"><span>${label}</span>${tog(k, label)}</div>`).join('')}` : ''}
       </div>`
     : `<div class="summary-line">
@@ -1220,9 +1225,11 @@ function render() {
   else if (r.state === 'playing' && r.game) html = viewGame(fresh);
   else if (r.state === 'final' && r.final) html = viewFinal(fresh);
   else html = viewLoading();
+  const chatScroll = $chatList.scrollTop;
   $app.innerHTML = html;
   document.body.classList.toggle('at-home', !r);
   document.body.classList.toggle('has-actionbar', !!$app.querySelector('.actionbar'));
+  placeChat(chatScroll);
 
   document.querySelectorAll('.source-list').forEach((el, i) => { el.scrollTop = scrollers[i] || 0; });
   if (focusId) {
@@ -2227,6 +2234,13 @@ const actions = {
     socket.emit('night:end');
   },
   'close-night'() { closeNightResult(); },
+  'chat-toggle'() {
+    S.chatOpen = !S.chatOpen;
+    if (S.chatOpen) S.chatUnread = 0;
+    placeChat();
+    renderChatList();
+    (S.chatOpen ? $chat.querySelector('#chat-input') : $chatFab).focus();
+  },
   'set-common'(e, el) {
     const v = el.dataset.value;
     socket.emit('settings:set', { preferShared: v === 'first', sharedOnly: v === 'only' });
@@ -2414,6 +2428,12 @@ socket.on('room:state', (st) => {
   const prev = S.room;
   // Clips from players' files come as paths on this game ("/media/…"): compared with audio.src later.
   if (st.game) for (const k of ['audio', 'nextAudio']) if (st.game[k]) st.game[k] = new URL(st.game[k], location.href).href;
+  // Another room (or none): its own conversation (the history comes right after).
+  if (prev?.code !== st.code) {
+    S.chat = [];
+    S.chatUnread = 0;
+    renderChatList();
+  }
   // Joining a room whose night already ended: its champion isn't news to us.
   if (st.nightResult && prev?.code !== st.code) S.nightJoinedAt = `${st.code}:${st.nightResult.id}`;
   S.room = st;
@@ -2430,6 +2450,83 @@ socket.on('net:ping', (ack) => { if (typeof ack === 'function') ack(); });
 // Reactions float up everyone's screen, in their own layer (re-renders don't touch them).
 const $react = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'react-root' }));
 $react.setAttribute('aria-hidden', 'true');
+// ---- chat: one conversation per room, in the lobby's chat card or a box at the bottom right ----
+// One element for the whole visit, moved between the two places: what you're typing and where
+// you scrolled stay put when the screen redraws.
+S.chat = [];
+S.chatUnread = 0;
+S.chatOpen = matchMedia('(min-width: 1100px)').matches; // the in-game box starts open on big screens
+S.chatWhere = null;
+const $chatDock = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'chat-dock', hidden: true }));
+const $chat = Object.assign(document.createElement('section'), { className: 'chat' });
+$chat.setAttribute('aria-label', 'Chat');
+$chat.innerHTML = `
+  <div class="chat-head row"><h2 class="h3">Chat</h2><span class="spacer"></span>
+    <button type="button" class="chat-hide" data-action="chat-toggle" aria-label="Hide the chat" title="Hide the chat">–</button></div>
+  <ol class="chat-list" aria-live="polite" aria-label="Messages"></ol>
+  <form class="chat-form" autocomplete="off">
+    <input id="chat-input" class="input" maxlength="300" placeholder="Say something…" aria-label="Message to everyone in the room">
+    <button class="btn btn-small btn-primary" type="submit">Send</button>
+  </form>`;
+const $chatList = $chat.querySelector('.chat-list');
+const $chatFab = Object.assign(document.createElement('button'), { type: 'button', className: 'chat-fab' });
+$chatFab.dataset.action = 'chat-toggle';
+$chat.querySelector('form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const input = $chat.querySelector('#chat-input');
+  const text = input.value.trim();
+  if (!text) return;
+  socket.emit('chat:say', { text });
+  input.value = '';
+});
+
+function renderChatList() {
+  const atBottom = $chatList.scrollHeight - $chatList.scrollTop - $chatList.clientHeight < 40;
+  $chatList.innerHTML = S.chat.length
+    ? S.chat.map((m) => `<li class="chat-msg ${m.from === S.room?.you ? 'mine' : ''}"><b style="color:${colorOf(m.from)}">${esc(m.name)}</b> ${esc(m.text)}</li>`).join('')
+    : '<li class="chat-empty muted small">No messages yet. Say hi 👋</li>';
+  if (atBottom || S.chatJump) $chatList.scrollTop = $chatList.scrollHeight;
+  S.chatJump = false;
+  $chatFab.innerHTML = `💬${S.chatUnread ? `<span class="chat-badge">${S.chatUnread > 99 ? '99+' : S.chatUnread}</span>` : ''}`;
+  $chatFab.setAttribute('aria-label', S.chatUnread ? `Open the chat, ${plural(S.chatUnread, 'new message')}` : 'Open the chat');
+}
+
+/** Where the chat goes: the lobby's chat card, a box at the bottom right otherwise, or nowhere outside a room. */
+function placeChat(scroll = null) {
+  const r = S.room;
+  const slot = r?.state === 'lobby' ? $app.querySelector('#chat-slot') : null;
+  const where = !r ? null : slot ? 'lobby' : S.chatOpen ? 'dock' : 'fab';
+  $chatDock.hidden = !r || where === 'lobby';
+  $chat.classList.toggle('floating', where === 'dock');
+  if (where === 'lobby') slot.append($chat);
+  else if (where === 'dock') $chatDock.append($chat);
+  else $chat.remove();
+  if (where === 'fab') $chatDock.append($chatFab);
+  else $chatFab.remove();
+  // Same place as before: the same scroll. Somewhere new: the latest messages.
+  if (where !== S.chatWhere) S.chatJump = true;
+  else if (scroll != null) $chatList.scrollTop = scroll;
+  S.chatWhere = where;
+  if (S.chatJump) renderChatList();
+}
+
+socket.on('chat:history', (list) => {
+  S.chat = Array.isArray(list) ? list.slice(-200) : [];
+  S.chatUnread = 0;
+  S.chatJump = true;
+  renderChatList();
+});
+socket.on('room:chat', (m) => {
+  if (!m?.text) return;
+  S.chat.push(m);
+  if (S.chat.length > 200) S.chat.shift();
+  const mine = m.from === S.room?.you;
+  if (!mine && S.chatWhere === 'fab') S.chatUnread += 1;
+  if (mine) S.chatJump = true;
+  renderChatList();
+});
+renderChatList();
+
 socket.on('room:reaction', ({ from, emoji } = {}) => {
   if (S.room?.state !== 'playing' || !S.room.game?.reactions?.some(([e]) => e === emoji)) return;
   const p = S.room.players.find((x) => x.id === from);

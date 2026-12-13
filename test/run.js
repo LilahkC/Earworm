@@ -15,7 +15,7 @@ import { normalizeSpotifyTrack, trackKey, cleanTitle, extractTrackIds, shuffle }
 import { SpotifyClient, spotifyPause, tokenHooks } from '../lib/spotify.js';
 import { createRememberStore } from '../lib/remember.js';
 import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly } from '../lib/deezer.js';
-import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS, bestOf, localTrack, publicTrack, REACTION_POOL, REACTIONS_SHOWN } from '../lib/room.js';
+import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS, bestOf, localTrack, publicTrack, REACTION_POOL, REACTIONS_SHOWN, CHAT_KEEP, CHAT_MAX } from '../lib/room.js';
 import { LibraryIndex } from '../lib/libindex.js';
 import { createLocalStore, cleanLocalSong, kindOf } from '../lib/localsongs.js';
 import { fromFileName, readTags } from '../public/localfiles.js';
@@ -1297,6 +1297,74 @@ await test('tonight’s scoreboard: points add up over the games, until the host
   play({ h: 100, g: 0 });
   assert.equal(room.view('h').night.games, 1);
   assert.equal(room.view('h').night.standings[1].wins, 0, 'no win for 0 points');
+  room.destroy();
+});
+
+await test('chat: to everyone in the room, cleaned up, the last messages kept for latecomers', () => {
+  const sent = [];
+  const room = new Room('CHAT', { emit: (sid, ev, data) => ev === 'room:chat' && sent.push([sid, data]), spotifyFor: () => null, deezer: { ...DEEZER_NONE } });
+  room.join({ id: 'h', name: 'Host', spotify: false }, 'sock-h');
+  room.join({ id: 'g', name: 'Guest', spotify: false }, 'sock-g');
+  assert.equal(room.say('g', '   '), false, 'nothing to send');
+  assert.equal(room.say('nobody', 'hi'), false, 'only players in the room');
+  assert.equal(room.say('g', '  hello \n  there  '), true);
+  assert.deepEqual(sent.map(([sid]) => sid).sort(), ['sock-g', 'sock-h'], 'everyone sees it');
+  assert.equal(sent[0][1].text, 'hello there');
+  assert.equal(sent[0][1].name, 'Guest');
+  room.say('h', 'x'.repeat(1000));
+  assert.equal(room.chatLog.at(-1).text.length, CHAT_MAX, 'long messages are cut');
+  room.state = 'playing'; // also during a game
+  assert.equal(room.say('h', 'GG'), true);
+  for (let i = 0; i < 150; i++) room.say('h', `m${i}`);
+  assert.equal(room.chatLog.length, CHAT_KEEP);
+  assert.equal(room.chatLog.at(-1).text, 'm149');
+  room.destroy();
+});
+
+await test('Japanese translation: an option, on by default; off, names stay as they are', async () => {
+  const jp = Array.from({ length: 6 }, (_, i) => ({ ...T(`夜に駆ける${i}`, `ヨアソビ${i}`), deezerId: 900 + i, preview: 'https://clip' }));
+  let asked = 0;
+  const room = new Room('JPTR', {
+    emit: () => {}, spotifyFor: () => ({ playlistTracks: async () => jp, likedAmong: async () => new Set() }), deezer: { ...DEEZER_NONE },
+    toEnglish: async (n) => { asked++; return `EN ${n}`; }, romanizeTitle: async (x) => { asked++; return `romaji ${x}`; },
+  });
+  room.join({ id: 'h', name: 'H', spotify: true }, 'h');
+  room.setSources('h', { liked: false, playlists: [{ id: 'p', name: 'P', total: 6 }] });
+  assert.equal(room.settings.translate, true);
+  room.setSettings('h', { rounds: 3, noRepeats: false, translate: 'no' });
+  assert.equal(room.settings.translate, true, 'ignores bad values');
+  await room.start('h');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.ok(asked > 0, 'on: looked up');
+  assert.ok(room.game.rounds[0].track.artists[0].startsWith('EN '));
+  room.state = 'lobby';
+  room.setSettings('h', { translate: false });
+  asked = 0;
+  await room.start('h');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.equal(asked, 0, 'off: nothing looked up');
+  assert.ok(/^ヨアソビ/.test(room.game.rounds[0].track.artists[0]), 'the original name');
+  assert.ok(room.game.rounds[0].choices.every((c) => !c.title.startsWith('romaji')));
+  room.destroy();
+});
+
+await test('a player still reconnecting brings no songs to the game, and gets no game on tonight’s board', async () => {
+  const withClip = (x, i) => ({ ...x, deezerId: 700 + i, preview: 'https://clip' });
+  const of = { h: lib('h', 20).map(withClip), g: lib('g', 20).map(withClip) };
+  const room = new Room('RECO', { emit: () => {}, spotifyFor: (id) => ({ playlistTracks: async () => of[id], likedAmong: async () => new Set() }), deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n, romanizeTitle: async (x) => x });
+  for (const id of ['h', 'g']) {
+    room.join({ id, name: id.toUpperCase(), spotify: true }, id);
+    room.setSources(id, { liked: false, playlists: [{ id: 'p', name: 'P', total: 20 }] });
+  }
+  room.setSettings('h', { rounds: 10 });
+  room.socketGone('g', 'g'); // G's page dropped: "Reconnecting…"
+  assert.deepEqual(room.notReady().map((p) => p.id), [], 'not waited for either');
+  await room.start('h');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.equal(room.game.rounds.length, 10);
+  assert.ok(room.game.rounds.every((r) => r.track.title.startsWith('h ')), 'only the songs of players who are here');
+  room.finish();
+  assert.deepEqual(room.view('h').night.standings.map((x) => x.id), ['h']);
   room.destroy();
 });
 
