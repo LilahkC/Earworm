@@ -8,15 +8,17 @@ A multiplayer guess-the-song game. Everyone brings their music (Spotify, Deezer,
   - **Deezer:** paste your profile link to add your Loved tracks and playlists. No login needed.
   - **Copy-paste:** in the Spotify app on a computer, open a list, press Ctrl+A then Ctrl+C, and paste. No login needed.
   - **Files:** music videos (.mp4) and songs (.m4a, .mp3…) from your device. Only a 30-second clip of each is sent to the game.
+- **↻ Refresh:** made a playlist on Spotify or Deezer while in the room? Refresh reads your lists again: new playlists show up, picked ones get their new size.
 - **Leave songs out:** open any of your lists (**Songs**) and untick the songs you don't want in the game.
 - **Fair blend:** every player gets the same number of rounds (10 rounds, 2 players → 5 each), drawn at random and mixed.
 - **Tricky choices:** the wrong answers come from the same album or artist.
 - **Speed round (option):** hear only 1, 3 or 5 seconds of each song, twice, then the whole clip at the answer.
 - **Only songs in common (option):** a game made only of songs at least two players have.
-- **Reactions:** send an emoji during the answer; it floats up everyone's screen. Each answer offers 8 of 40, picked at random.
+- **Reactions:** send an emoji during the answer; it floats up everyone's screen. Each answer offers 8 picked at random from every emoji Windows can draw (1,647).
 - **Chat:** talk with the room before the game (in the lobby) and during it (the box at the bottom right, which you can hide).
-- **Japanese translated:** Japanese titles in romaji and artists' names in English. On by default; the host can turn it off in More options.
-- **Tonight's scoreboard:** points add up over every game played in the room; the host ends the night to crown the champion.
+- **Japanese translated:** Japanese titles in romaji and artists' names in English. Each player chooses for themselves (lobby switch, or **あ → Romaji** in game); on by default and remembered.
+- **Tonight's scoreboard:** points add up over every game played in the room; the host ends the night to crown the champion, with a **Best of the night** (fastest answer, longest streak, hardest song… over every game).
+- **End game:** the host can stop a game at any point and go back to the lobby (asked twice). A game ended early doesn't count on tonight's scoreboard.
 
 ## Play (Windows)
 
@@ -94,6 +96,7 @@ Deezer doesn't let other sites play its songs (only 30-second clips) and no long
 - During the countdown it loads the song at the round's point, muted then paused; at the start time the game page starts it, then checks the position and corrects it, like Spotify.
 - It uses Deezer's own web player (`window.dzPlayer`), which isn't a public API: a Deezer update can break it. When a round doesn't start, that player hears the clip instead.
 - While a game runs, the Deezer tab's title is hidden (it would show the song).
+- With it on, the ♡ button after each answer saves the song to the player's Deezer **Favourite tracks** (instead of Spotify's Liked Songs), through deezer.com's own site API in their tab. Songs from Spotify or files are looked up on Deezer first. Needs version 1.1 of the extension.
 - Install: download `Earworm-Deezer.zip` from the release, unzip it, open `chrome://extensions`, turn on Developer mode, "Load unpacked". Then "Turn on" in the Deezer box of the game.
 
 ## Develop

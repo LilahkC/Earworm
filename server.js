@@ -138,6 +138,7 @@ const playerInfo = (s) => ({
   name: s.name || s.profile?.name || 'Player',
   avatar: s.profile?.image || null,
   spotify: !!s.spotify,
+  translate: s.translate !== false, // Japanese names translated: this player's own choice
 });
 
 function refreshPlayerInRooms(s) {
@@ -235,6 +236,7 @@ app.post('/api/remember', async (req, res) => {
   if (rec?.deezer) s.savedDeezer = rec.deezer;
   if (rec?.local) s.savedLocal = rec.local;
   if (rec?.excluded) s.savedExcluded = rec.excluded;
+  if (typeof rec?.translate === 'boolean') s.translate = rec.translate;
   let error = null;
   if (rec?.auth && !s.spotify && CLIENT_ID) {
     rememberedAuth.set(rec.auth, rec.id);
@@ -516,6 +518,13 @@ io.on('connection', (socket) => {
       ack({ ok: false, error: 'Deezer didn’t answer. Try again in a moment.' });
     }
   });
+  socket.on('deezer:refresh', async (_data, ack) => {
+    if (typeof ack !== 'function') return;
+    if (!room) return ack({ ok: false, error: 'Join a room first.' });
+    const result = await room.refreshDeezer(s.playerId).catch(() => ({ ok: false, error: 'Deezer didn’t answer. Try again in a moment.' }));
+    if (result.ok) keepDeezer();
+    ack(result);
+  });
   socket.on('deezer:toggle', ({ id } = {}) => {
     room?.toggleDeezer(s.playerId, String(id || ''));
     keepDeezer();
@@ -570,12 +579,23 @@ io.on('connection', (socket) => {
   socket.on('answer', ({ choiceId } = {}) => room?.answer(s.playerId, choiceId, oneWayLag()));
   socket.on('react', ({ emoji } = {}) => room?.react(s.playerId, String(emoji || '')));
   socket.on('chat:say', ({ text } = {}) => room?.say(s.playerId, text));
+  // Japanese names in romaji and English, or as they are: for this player only, kept for next time.
+  socket.on('pref:translate', ({ on } = {}) => {
+    s.translate = !!on;
+    remember.set(s.rememberId, 'translate', s.translate);
+    room?.setTranslate(s.playerId, s.translate);
+  });
   // Clock sync: browsers measure round trips to know the server's time to a few ms.
   socket.on('time:ping', (ack) => typeof ack === 'function' && ack(Date.now()));
   socket.on('track:like', async ({ index, like = true } = {}, ack) => {
     if (typeof ack !== 'function') return;
     if (!room) return ack({ ok: false, error: 'Join a room first.' });
     ack(await room.likeTrack(s.playerId, Number(index), like !== false));
+  });
+  // ♥ with the Deezer extension: the song's Deezer id (the extension saves it in the player's own tab).
+  socket.on('track:deezer', async ({ index } = {}, ack) => {
+    if (typeof ack !== 'function') return;
+    ack(room ? await room.deezerIdOf(Number(index)) : { ok: false, error: 'Join a room first.' });
   });
   socket.on('game:lobby', () => room?.backToLobby(s.playerId));
   socket.on('night:end', () => room?.endNight(s.playerId));

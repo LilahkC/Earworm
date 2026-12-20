@@ -825,3 +825,29 @@ body.has-actionbar #chat-dock { bottom: 104px; }
   .lobby-side { display: contents; }
   .chat-card { order: 3; }
 }
+
+/* ---------- Japanese names: each player's own switch ---------- */
+.settings-card .just-me { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--line); }
+.jp-pill { cursor: pointer; font: inherit; border: 1px solid var(--line); background: transparent; color: var(--muted); }
+.jp-pill.on { color: var(--text); border-color: var(--accent); }
+.jp-pill.on::before { background: var(--accent); }
+.jp-pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ♥ to Deezer (with the Deezer extension) */
+.save-btn.deezer.saved { background: rgba(162, 56, 255, .22); border-color: #a238ff; color: #fff; }
+
+/* ↻ Refresh the player's Spotify playlists / Deezer lists */
+.refresh-row { margin: 0 0 8px; gap: 8px; }
+.refresh-btn[aria-disabled="true"] { opacity: .7; pointer-events: none; }
+
+/* Best of the night, in the champion window: scrolls with the rest */
+.night-panel { overflow-y: auto; }
+.night-panel .best-of { margin: 6px 0 0; text-align: left; }
+.night-panel .best-of h2 { text-align: center; }
+.night-panel .best-of ul { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.night-panel > * { flex-shrink: 0; }
+.night-panel .night-list { overflow: visible; }
+
+/* Host: end the game early */
+.end-game.confirm { background: var(--coral); border-color: var(--coral); color: #fff; }
+@media (max-width: 560px) { .jp-pill .jp-label { display: none; } }

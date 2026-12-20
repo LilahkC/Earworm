@@ -1,6 +1,7 @@
 // Runs inside deezer.com, next to Deezer's own player (window.dzPlayer), and drives it for the
 // game: load a song at a point (muted, then paused), start it, report where it is, seek, stop.
-// While a game runs, the tab's title hides the song's name.
+// While a game runs, the tab's title hides the song's name. It also saves songs to the player's
+// Favourite tracks (♥), through deezer.com's own site API, as the logged-in player.
 (() => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const player = () => window.dzPlayer;
@@ -62,7 +63,44 @@
     }
   };
 
+  // deezer.com's own API (the one its pages use), with the player's login. The token comes from
+  // getUserData; an expired one is fetched again once.
+  let token = null;
+  async function gw(method, body = {}, retry = true) {
+    const call = async (m, t, b) => (await fetch(`/ajax/gw-light.php?method=${m}&input=3&api_version=1.0&api_token=${encodeURIComponent(t)}`, {
+      method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b),
+    })).json();
+    if (!token) {
+      const u = await call('deezer.getUserData', '', {});
+      if (!Number(u?.results?.USER?.USER_ID)) throw new Error('not-logged-in');
+      token = u.results.checkForm;
+    }
+    const r = await call(method, token, body);
+    const err = r?.error && Object.keys(r.error).length ? r.error : null;
+    if (err) {
+      if (err.NEED_USER_AUTH_REQUIRED) throw new Error('not-logged-in');
+      if (retry && err.VALID_TOKEN_REQUIRED) {
+        token = null;
+        return gw(method, body, false);
+      }
+      throw new Error(JSON.stringify(err).slice(0, 200));
+    }
+    return r.results;
+  }
+
   const commands = {
+    // The ids of the player's Favourite tracks (so songs already in them show ♥).
+    async favorites() {
+      const r = await gw('song.getFavoriteIds', { nb: 10000, start: 0, checksum: null });
+      return { ok: true, ids: (r?.data || []).map((x) => String(x.SNG_ID)) };
+    },
+
+    // ♥ Add a song to the Favourite tracks, or take it back out.
+    async favorite({ id, on }) {
+      await gw(on ? 'favorite_song.add' : 'favorite_song.remove', { SNG_ID: String(id) });
+      return { ok: true };
+    },
+
     async connect() {
       const ok = await waitFor(() => player()?.control && typeof player().play === 'function', 10000);
       if (!ok) return { ok: false, error: 'no-player' };

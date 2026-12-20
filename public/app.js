@@ -94,8 +94,23 @@ const spotifyLink = (t) => (t.spotifyId
   ? `https://open.spotify.com/track/${encodeURIComponent(t.spotifyId)}`
   : `https://open.spotify.com/search/${encodeURIComponent(`${t.title} ${t.artists?.[0] || ''}`)}`);
 
-/** ♥ Save to your Spotify Liked Songs (Spotify players), or open it in Spotify (everyone else). */
+/** ♥ with the Deezer extension on: in my Deezer Favourite tracks? My own clicks first, else what Deezer said. */
+const dzKeyOf = (t) => `dz:${savedKey(t)}`;
+const isDzSaved = (t) => (S.saved.has(dzKeyOf(t)) ? S.saved.get(dzKeyOf(t)) : !!(t.deezerId && DZ.fav?.has(String(t.deezerId))));
+
+/** ♥ Save to your Deezer Favourite tracks (with the Deezer extension on). */
+function deezerSaveButton(t, index, small) {
+  const saved = isDzSaved(t);
+  const busy = S.saving.has(dzKeyOf(t));
+  const label = saved ? `In your Deezer Favourite tracks. Click to remove “${t.title}”` : `Save “${t.title}” to your Deezer Favourite tracks`;
+  return `<button class="btn btn-small save-btn deezer ${saved ? 'saved' : ''} ${small ? 'mini' : ''}" data-action="like" data-index="${index}"
+    aria-pressed="${saved}" ${busy ? 'aria-disabled="true"' : ''} title="${esc(label)}" aria-label="${esc(label)}">
+    ${busy ? '…' : saved ? (small ? '♥' : '♥ In Favourites') : small ? '♡' : '♡ Save to Deezer'}</button>`;
+}
+
+/** ♥ Save to your Deezer favourites (Deezer extension on), your Spotify Liked Songs (Spotify players), or open it in Spotify (everyone else). */
 function saveButton(t, index, small = false) {
+  if (dzCanSave()) return deezerSaveButton(t, index, small);
   if (!S.me?.spotify) {
     return `<a class="btn btn-small btn-ghost save-btn" target="_blank" rel="noopener" href="${spotifyLink(t)}" title="Open it in Spotify to like it there">Open in Spotify ↗</a>`;
   }
@@ -315,7 +330,9 @@ function appBar() {
     <button class="code-pill" data-action="copy-link" title="Copy the invite link" aria-label="Room ${esc(r.code.split('').join(' '))}. Copy the invite link">${esc(r.code)}<small>Copy link</small></button>
     <span class="spacer"></span>
     <span class="meta-pill ${full ? 'full' : 'clips'}" title="${modeTitle}">${mode}</span>
+    ${g ? `<button class="meta-pill jp-pill ${r.translate ? 'on' : ''}" data-action="toggle-jp" aria-pressed="${!!r.translate}" title="Japanese songs in romaji, artists’ names in English (just for you)" aria-label="Japanese songs in romaji, artists’ names in English (just for you)">あ<span class="jp-label"> → Romaji</span></button>` : ''}
     <label class="vol" title="Volume"><span aria-hidden="true">🔈</span><input type="range" id="volume" min="0" max="1" step="0.05" value="${volume}" aria-label="Volume"></label>
+    ${(g || r.state === 'loading') && r.hostId === r.you ? `<button class="btn btn-small btn-ghost end-game ${S.confirmEnd ? 'confirm' : ''}" data-action="end-game" title="End this game for everyone and go back to the lobby">${S.confirmEnd ? 'Sure? End it' : 'End game'}</button>` : ''}
     <button class="btn btn-small btn-ghost" data-action="leave">Leave</button>
   </header>`;
 }
@@ -427,6 +444,7 @@ function renderNightResult() {
           <h2 id="night-title">${esc(c.name)}${c.id === S.room.you ? ' <span class="badge you">You</span>' : ''}</h2>
           <p class="muted">${fmt(c.points)} points · won ${c.wins} of ${plural(c.games, 'game')}</p></div>`).join('')}</div>
         ${nightBoard(res.standings)}
+        ${bestOfView(res.bestOf, true, 'Best of the night')}
         <footer class="row"><span class="spacer"></span><button class="btn btn-primary" id="night-close" data-action="close-night">Close</button></footer>
       </section>`;
     document.body.classList.add('panel-open');
@@ -539,6 +557,7 @@ function spotifyTab(me) {
   const pls = lib.playlists.filter((p) => !f || p.name.toLowerCase().includes(f) || p.owner.toLowerCase().includes(f));
   const selected = new Set(src.playlists.map((p) => p.id));
   return `${playbackStatus()}
+    ${refreshRow('spotify', 'Made a new playlist on Spotify?')}
     ${lib.playlists.length > 8 ? `<input class="input" id="filter" placeholder="Search your playlists" aria-label="Search your playlists" value="${esc(S.filter)}" style="margin-top:4px">` : ''}
     <div class="source-list">
       ${!f ? `<div class="source-row"><button type="button" role="checkbox" aria-checked="${src.liked}" id="src-liked" class="source ${src.liked ? 'on' : ''}" data-action="toggle-liked">
@@ -555,6 +574,56 @@ function spotifyTab(me) {
       ${!pls.length && f ? `<p class="muted small">No playlist matches “${esc(S.filter)}”.</p>` : ''}
       ${!lib.playlists.length ? `<p class="muted small">No playlists found on your account.</p>` : ''}
     </div>`;
+}
+
+/** ↻ Read the player's Spotify playlists or Deezer lists again (made a playlist since?). */
+function refreshButton(source) {
+  const busy = S.refreshing === source;
+  const name = source === 'spotify' ? 'Spotify playlists' : 'Deezer lists';
+  return `<button class="btn btn-small btn-ghost refresh-btn" data-action="refresh-music" data-source="${source}" ${busy ? 'aria-disabled="true"' : ''} title="Load your ${name} again" aria-label="Refresh your ${name}">${busy ? '↻ Refreshing…' : '↻ Refresh'}</button>`;
+}
+const refreshRow = (source, hint) => `<div class="row refresh-row"><span class="small muted spacer">${hint}</span>${refreshButton(source)}</div>`;
+
+/** Spotify: the playlists again, and the picked ones updated (new size, renamed, or gone). */
+async function refreshSpotify() {
+  const known = new Set((S.library?.playlists || []).map((p) => p.id));
+  const res = await fetch('/api/library').catch(() => null);
+  const body = await res?.json().catch(() => null);
+  if (!res?.ok || !body?.playlists) {
+    if (res?.status === 401) {
+      S.me.spotify = null;
+      return toast('Your Spotify session expired, connect again.');
+    }
+    return toast(`Couldn’t refresh your Spotify playlists${body?.error ? ` (${body.error})` : ''}.`, 6000);
+  }
+  S.library = body;
+  S.libraryState = 'ready';
+  const me = myPlayer();
+  if (me?.sources) {
+    const byId = new Map(body.playlists.map((p) => [p.id, p]));
+    const playlists = me.sources.playlists.filter((p) => byId.has(p.id)).map((p) => {
+      const x = byId.get(p.id);
+      return { id: x.id, name: x.name, total: x.total || 0, image: x.image || null };
+    });
+    const next = { ...me.sources, playlists, likedTotal: body.likedTotal ?? me.sources.likedTotal };
+    if (JSON.stringify(next) !== JSON.stringify(me.sources)) emitSources(next);
+  }
+  const added = body.playlists.filter((p) => !known.has(p.id)).length;
+  toast(added ? `${plural(added, 'new playlist')} from Spotify` : 'Your Spotify playlists are up to date');
+}
+
+/** Deezer: the profile's lists again (new playlists), and the picked ones updated. */
+function refreshDeezer() {
+  return new Promise((resolve) => {
+    socket.timeout(30000).emit('deezer:refresh', {}, (err, res) => {
+      if (err || !res?.ok) toast(res?.error || 'Deezer didn’t answer. Try again in a moment.', 6000);
+      else {
+        const parts = [res.added ? plural(res.added, 'new list') : null, res.removed ? `${plural(res.removed, 'list')} gone from Deezer` : null].filter(Boolean);
+        toast(parts.length ? `Deezer: ${parts.join(', ')}` : 'Your Deezer lists are up to date');
+      }
+      resolve();
+    });
+  });
 }
 
 function playbackStatus() {
@@ -587,12 +656,13 @@ function deezerTab(me) {
   return `${d?.profile ? `<div class="dz-profile">
         ${d.profile.image ? `<img class="avatar" src="${esc(d.profile.image)}" alt="">` : ''}
         <span class="spacer"><span class="small muted">Deezer profile</span><b style="display:block">${esc(d.profile.name)}</b></span>
+        ${refreshButton('deezer')}
         <button class="btn btn-small btn-ghost" data-action="deezer-clear">Remove</button>
       </div>` : `<p class="muted small" style="margin:0">Paste your <b>Deezer profile link</b> (your Loved tracks and playlists) or any <b>playlist or album link</b>. No login needed.
         In the Deezer app: your profile → Share → Copy link.</p>`}
     <input class="input" id="deezer-link" style="margin-top:12px" placeholder="${d?.profile ? 'Add another Deezer playlist or album link' : 'https://www.deezer.com/profile/…'}" aria-label="Deezer profile, playlist or album link" value="${esc(S.deezerDraft || '')}" autocomplete="off" spellcheck="false">
     ${(d?.available?.length || extra.length) ? `<div class="source-list">${[...(d?.available || []), ...extra].map(row).join('')}</div>` : ''}
-    ${!d?.profile && extra.length ? `<button class="btn btn-small btn-ghost" data-action="deezer-clear" style="margin-top:8px">Remove all Deezer lists</button>` : ''}
+    ${!d?.profile && extra.length ? `<div class="row" style="margin-top:8px;gap:8px">${refreshButton('deezer')}<button class="btn btn-small btn-ghost" data-action="deezer-clear">Remove all Deezer lists</button></div>` : ''}
     ${S.me?.remembering && (d?.profile || extra.length) ? '<p class="small muted" style="margin:8px 0 0">Saved for next time: on this host’s next games, your Deezer music is back by itself. “Remove” forgets it.</p>' : ''}
     ${SP.ready ? '' : deezerFullSongs()}`;
 }
@@ -932,7 +1002,6 @@ function settingsCard(r, host) {
   const extras = [
     ['charts', 'Mix in the Top Charts', 'Top Charts mixed in'],
     ['noRepeats', 'Avoid songs already played in this room', 'No repeats'],
-    ['translate', 'Japanese songs in romaji, artists’ names in English', 'Japanese translated'],
   ];
   // Songs at least two players have: saved for last (each player's own songs go first), a few first, or nothing else.
   const common = st.sharedOnly ? 'only' : st.preferShared ? 'first' : 'mix';
@@ -944,7 +1013,7 @@ function settingsCard(r, host) {
         <div class="setting"><span>Time to answer</span>${seg('roundTime', 'Time to answer', TIME_OPTIONS, (o) => `${o}s`)}</div>
         <div class="setting"><span>Songs start</span>${seg('startAt', 'Where songs start', ['intro', 'middle', 'random'], (o) => START_LABEL[o])}</div>
         <div class="setting"><span>Speed round <small class="muted">a few seconds, twice</small></span>${seg('speed', 'Speed round: seconds heard, twice', [0, 1, 3, 5], (o) => (o ? `${o}s` : 'Off'))}</div>
-        <button class="fold ${S.moreOpts ? 'open' : ''}" data-action="more-opts" aria-expanded="${!!S.moreOpts}"><span><b>More options</b> · ${extraOn.join(', ') || 'songs in common, Top Charts, no repeats, Japanese'}</span></button>
+        <button class="fold ${S.moreOpts ? 'open' : ''}" data-action="more-opts" aria-expanded="${!!S.moreOpts}"><span><b>More options</b> · ${extraOn.join(', ') || 'songs in common, Top Charts, no repeats'}</span></button>
         ${S.moreOpts ? `<div class="setting"><span>Songs in common</span>${commonSeg}</div>${extras.map(([k, label]) => `<div class="setting"><span>${label}</span>${tog(k, label)}</div>`).join('')}` : ''}
       </div>`
     : `<div class="summary-line">
@@ -957,12 +1026,18 @@ function settingsCard(r, host) {
     <div class="row"><span class="step" aria-hidden="true">2</span><h2 class="h3">${host ? 'Game settings' : 'The game'}</h2><span class="spacer"></span>
       <span class="small muted">${host ? 'Only you can change these' : 'The host picks these'}</span></div>
     ${controls}
+    <div class="setting just-me"><span>Japanese songs in romaji, artists’ names in English <small class="muted">just for you</small></span>${jpToggle(r)}</div>
     <div class="blend">
       <div class="blend-bar" aria-hidden="true">${parts.map((p) => `<span style="flex-grow:1;--c:${colorOf(p.id)};${phaseDelay(3000)}" title="${esc(p.name)}"></span>`).join('')}</div>
       <div class="blend-legend">${parts.map((p) => `<span><i style="background:${colorOf(p.id)}"></i>${esc(p.name)} <span class="muted">${p.id === 'charts' ? 'top 100' : `~${fmt(p.n)}`}</span></span>`).join('')}</div>
       <p class="small muted" style="margin:8px 0 0">${esc(blendText)} ${esc(audioNote)}</p>
     </div>
   </section>`;
+}
+
+/** This player's own switch: Japanese names translated or as they are (lobby, and in game). */
+function jpToggle(r) {
+  return `<button id="my-translate" class="toggle ${r.translate ? 'on' : ''}" role="switch" aria-label="Japanese songs in romaji, artists’ names in English, just for you" aria-checked="${!!r.translate}" data-action="toggle-jp"></button>`;
 }
 
 function viewLoading() {
@@ -1134,12 +1209,12 @@ function viewGame(fresh) {
   </div>`;
 }
 
-/** The game's highlights, under the podium (3 of them, picked at random by the server). */
-function bestOfView(list, fresh) {
+/** Highlights: the game's under the podium (3), the night's in the champion window (6). Picked at random by the server. */
+function bestOfView(list, fresh, title = 'Best of the game') {
   if (!list?.length) return '';
   const names = (who) => who.map((p) => `<b style="color:${colorOf(p.id)}">${esc(p.name)}</b>`).join(' & ');
   return `<section class="best-of">
-    <h2 class="h3">Best of the game</h2>
+    <h2 class="h3">${title}</h2>
     <ul>${list.map((h, i) => `
       <li class="award ${fresh ? 'enter' : ''}" style="animation-delay:${fresh ? 400 + i * 90 : 0}ms">
         ${h.image ? `<img class="award-cover" src="${esc(h.image)}" alt="" loading="lazy">` : `<span class="award-icon" aria-hidden="true">${h.icon}</span>`}
@@ -1189,7 +1264,7 @@ function viewFinal(fresh) {
             <span class="meta"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artists.join(', '))}</span><span class="s">from ${esc(t.from.join(' & '))}</span>
               ${t.holders?.length ? `<span class="s also" title="${esc(t.holders.map((h) => `${h.name}: ${h.where.join(', ')}`).join(' · '))}">also in ${esc(t.holders.map((h) => h.name).join(', '))}’s library</span>` : ''}</span>
           </a>
-          ${S.me?.spotify ? `<span class="card-save">${saveButton(t, i, true)}</span>` : ''}
+          ${S.me?.spotify || dzCanSave() ? `<span class="card-save">${saveButton(t, i, true)}</span>` : ''}
         </li>`).join('')}</ul>
     </section>
   </div>
@@ -1599,6 +1674,7 @@ function spFallback(key, why) {
  * reached by then. Then the real position is checked and corrected.
  */
 function startSpotify(g, key) {
+  spUsed = true;
   if (spKey === key || spFailedKey === key) return;
   spKey = key;
   const start = roundStart(g);
@@ -1639,7 +1715,7 @@ async function spCheck(g, key, start, sentAt, round) {
 // deezer.com tab (their own account): during the countdown it loads the song at the round's
 // point, paused; it starts at the announced time, then it's checked and corrected like Spotify.
 
-const DZ = { ext: document.documentElement.dataset.earwormDeezer || null, status: 'off', error: null, ready: false, lag: 250 };
+const DZ = { ext: document.documentElement.dataset.earwormDeezer || null, status: 'off', error: null, ready: false, lag: 250, fav: null };
 const DEEZER_EXTENSION = 'https://github.com/LilahkC/Earworm/releases/latest/download/Earworm-Deezer.zip';
 let dzKey = null; // round whose Deezer playback has started
 let dzPreparedKey = null;
@@ -1693,6 +1769,54 @@ function dzSetStatus(status, error = null) {
   DZ.ready = status === 'ready';
   reportAudio();
   render();
+  if (DZ.ready && dzCanSave() && !DZ.fav) loadDeezerFavorites();
+}
+
+/** ♥ goes to Deezer (Favourite tracks) for players with the extension on: version 1.1 and later can save. */
+const dzCanSave = () => DZ.ready && versionAtLeast(DZ.ext, '1.1.0');
+const versionAtLeast = (v, min) => {
+  const a = String(v || '0').split('.').map(Number);
+  const b = min.split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((a[i] || 0) !== b[i]) return (a[i] || 0) > b[i];
+  return true;
+};
+/** ♥ with the Deezer extension: the game finds the song's Deezer id, the extension saves it in the player's own deezer.com tab. */
+async function likeOnDeezer(t, index) {
+  const key = dzKeyOf(t);
+  if (S.saving.has(key)) return;
+  const like = !isDzSaved(t); // click again to take it back out
+  S.saving.add(key);
+  render();
+  let id = t.deezerId ? String(t.deezerId) : null;
+  let error = null;
+  if (!id) {
+    const r = await new Promise((resolve) => socket.timeout(15000).emit('track:deezer', { index }, (err, res) => resolve(err ? { ok: false } : res)));
+    id = r?.ok ? r.deezerId : null;
+    if (!id) error = r?.error || 'This song couldn’t be found on Deezer.';
+  }
+  const res = id ? await ext('favorite', { id, on: like }) : null;
+  S.saving.delete(key);
+  if (res?.ok) {
+    S.saved.set(key, like);
+    if (DZ.fav) DZ.fav[like ? 'add' : 'delete'](id);
+    toast(like ? `♥ “${t.title}” is in your Deezer Favourite tracks` : `“${t.title}” removed from your Deezer Favourite tracks`);
+    announce(like ? `${t.title} saved to your Deezer Favourite tracks.` : `${t.title} removed from your Deezer Favourite tracks.`);
+  } else {
+    error ||= res?.error === 'not-logged-in'
+      ? 'Log in to Deezer in your deezer.com tab first.'
+      : like ? 'Couldn’t save it to Deezer.' : 'Couldn’t remove it from Deezer.';
+    toast(error, 6000);
+  }
+  render();
+}
+
+/** Which songs are already in the player's Deezer Favourite tracks (shown as ♥ Saved). */
+async function loadDeezerFavorites() {
+  const r = await ext('favorites', {}, 20000);
+  if (r?.ok && Array.isArray(r.ids)) {
+    DZ.fav = new Set(r.ids);
+    render();
+  }
 }
 
 const DZ_LOGIN = 'Log in to Deezer in the deezer.com tab (it only plays 30-second previews to visitors), then click “Try again”.';
@@ -1717,6 +1841,7 @@ function disconnectDeezer() {
 
 /** During the countdown: the song is loaded at the round's point, and a timer starts it. */
 function dzPrepare(g, key) {
+  dzUsed = true;
   if (dzPreparedKey === key) return;
   dzPreparedKey = key;
   dzLoad = ext('load', { id: g.deezerId, positionMs: g.positionMs }, 12000).then((r) => {
@@ -1909,9 +2034,45 @@ setInterval(() => {
 
 // ---- routing: which source plays this round -----------------------------------------
 
+// Whether this game played through Spotify's player or the Deezer tab (to clear them when it ends).
+let spUsed = false;
+let dzUsed = false;
+let hadGame = false;
+
+/**
+ * The game is over (or left): nothing stays behind in the computer's media controls (Windows'
+ * media flyout, the browser's media button, the keyboard's play key), so nobody can resume a song.
+ * The clip players are emptied; Spotify's player in this tab is reconnected fresh, with no song;
+ * the deezer.com tab is reloaded by the extension (it comes back with nothing playing).
+ */
+function clearMedia() {
+  for (const el of [audio, preload]) {
+    el.pause();
+    if (el.getAttribute('src')) { el.removeAttribute('src'); el.load(); }
+  }
+  try {
+    if (navigator.mediaSession) { navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none'; }
+  } catch { /* not supported */ }
+  if (spUsed && SP.player) {
+    const player = SP.player;
+    player.disconnect();
+    SP.ready = false;
+    SP.deviceId = null;
+    setTimeout(() => { if (SP.player === player) player.connect(); }, 800); // ready again (a new device) well before the next game
+  }
+  if (dzUsed) ext('reset');
+  spUsed = false;
+  dzUsed = false;
+}
+
 function syncAudio() {
   const r = S.room;
   const g = r?.state === 'playing' ? r.game : null;
+  if (g) hadGame = true;
+  else if (hadGame) {
+    hadGame = false;
+    clearMedia();
+  }
   if (!g) {
     audio.pause();
     if (spKey !== null) spPause();
@@ -2145,6 +2306,7 @@ const actions = {
     const index = Number(el.dataset.index);
     const t = S.room?.state === 'final' ? S.room.final?.tracks?.[index] : g?.reveal?.track;
     if (!t) return;
+    if (dzCanSave()) return likeOnDeezer(t, index);
     const key = savedKey(t);
     if (S.saving.has(key)) return;
     const like = !isSaved(t); // click again to take it back out
@@ -2175,6 +2337,18 @@ const actions = {
   'skip-setup'() { S.skipSetup = true; render(); },
   'show-setup'() { S.skipSetup = false; render(); },
   'reload-library'() { loadLibrary(); },
+  async 'refresh-music'(e, el) {
+    const source = el.dataset.source;
+    if (S.refreshing) return;
+    S.refreshing = source;
+    render();
+    try {
+      await (source === 'spotify' ? refreshSpotify() : refreshDeezer());
+    } finally {
+      S.refreshing = null;
+      render();
+    }
+  },
   'toggle-liked'(e) {
     e.preventDefault();
     const me = myPlayer();
@@ -2234,8 +2408,29 @@ const actions = {
     socket.emit('night:end');
   },
   'close-night'() { closeNightResult(); },
+  // Host: end the game now, for everyone, back to the lobby (asked twice).
+  'end-game'() {
+    if (!S.confirmEnd) {
+      S.confirmEnd = true;
+      clearTimeout(S.confirmEndTimer);
+      S.confirmEndTimer = setTimeout(() => { S.confirmEnd = false; render(); }, 5000);
+      render();
+      document.querySelector('[data-action="end-game"]')?.focus();
+      return;
+    }
+    S.confirmEnd = false;
+    clearTimeout(S.confirmEndTimer);
+    socket.emit('game:lobby');
+  },
+  'toggle-jp'() {
+    if (!S.room) return;
+    S.room.translate = !S.room.translate; // shown at once; the server sends the names to match
+    socket.emit('pref:translate', { on: S.room.translate });
+    render();
+  },
   'chat-toggle'() {
     S.chatOpen = !S.chatOpen;
+    store.set('chat-open', S.chatOpen);
     if (S.chatOpen) S.chatUnread = 0;
     placeChat();
     renderChatList();
@@ -2455,7 +2650,9 @@ $react.setAttribute('aria-hidden', 'true');
 // you scrolled stay put when the screen redraws.
 S.chat = [];
 S.chatUnread = 0;
-S.chatOpen = matchMedia('(min-width: 1100px)').matches; // the in-game box starts open on big screens
+// The in-game box: as the player last left it (minimized stays minimized, also after a reload or
+// the next time they play); the first time, open on big screens.
+S.chatOpen = store.get('chat-open', matchMedia('(min-width: 1100px)').matches);
 S.chatWhere = null;
 const $chatDock = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'chat-dock', hidden: true }));
 const $chat = Object.assign(document.createElement('section'), { className: 'chat' });

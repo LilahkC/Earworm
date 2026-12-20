@@ -26,6 +26,13 @@ async function send(tabId, msg, tries) {
 
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   (async () => {
+    // After a game: reload the Deezer tab, so the game's last song doesn't stay in the computer's
+    // media controls (paused, ready to resume). It comes back with nothing playing.
+    if (msg.cmd === 'reset') {
+      const tab = await deezerTab(false);
+      if (tab) await chrome.tabs.reload(tab.id);
+      return { ok: true };
+    }
     const connect = msg.cmd === 'connect';
     const tab = await deezerTab(connect);
     if (!tab) return { ok: false, error: 'no-tab' };

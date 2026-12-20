@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Earworm: full songs with Deezer",
-  "version": "1.0.0",
-  "description": "Plays Earworm's songs in full in your own deezer.com tab, in sync with the other players.",
+  "version": "1.2.0",
+  "description": "Plays Earworm's songs in full in your own deezer.com tab, in sync with the other players, and saves the ones you like to your Favourite tracks.",
   "background": { "service_worker": "background.js" },
   "host_permissions": ["https://www.deezer.com/*"],
   "content_scripts": [
