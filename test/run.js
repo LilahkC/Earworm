@@ -14,8 +14,8 @@ import { blend, pickBalanced } from '../lib/blend.js';
 import { normalizeSpotifyTrack, trackKey, cleanTitle, extractTrackIds, shuffle } from '../lib/util.js';
 import { SpotifyClient, spotifyPause, tokenHooks } from '../lib/spotify.js';
 import { createRememberStore } from '../lib/remember.js';
-import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly } from '../lib/deezer.js';
-import { Room, makeChoices, COUNTDOWN_MS, REVEAL_MS, bestOf, localTrack, publicTrack, REACTION_POOL, REACTIONS_SHOWN, CHAT_KEEP, CHAT_MAX, NIGHT_BEST_OF_SHOWN } from '../lib/room.js';
+import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly, normalizeDeezerTrack } from '../lib/deezer.js';
+import { Room, makeChoices, sharedArtists, withoutFeat, COUNTDOWN_MS, REVEAL_MS, bestOf, localTrack, publicTrack, REACTION_POOL, REACTIONS_SHOWN, CHAT_KEEP, CHAT_MAX, NIGHT_BEST_OF_SHOWN } from '../lib/room.js';
 import { LibraryIndex } from '../lib/libindex.js';
 import { createLocalStore, cleanLocalSong, kindOf } from '../lib/localsongs.js';
 import { fromFileName, readTags } from '../public/localfiles.js';
@@ -321,6 +321,27 @@ await test('wrong answers from the artist’s songs show exactly the answer’s 
   assert.ok(!wrong.some((c) => c.title === 'Lemon'), 'never the answer itself');
 });
 
+await test('an artist with one song: the songs near it on Deezer (same series), not songs from anywhere', () => {
+  const answer = T('Excellent Condition', 'イクノディクタス (CV. 田澤茉純)');
+  const near = [
+    T('ユメヲカケル！', 'Nice Nature (CV: Kaori Maeda)'), T('うまぴょい伝説 (Game Size)', 'Maruzensky (CV: Lynn)'), T('うまぴょい伝説', 'Narita Brian (CV: Rika Kinugawa)'),
+    T('TAILWIND', 'Matikanetannhauser (CV: Hikaru Tono)'), T('Hat on your Head！ (PV Size)', 'Rice Shower (CV: Manaka Iwami)'),
+  ].map((t) => ({ ...t, near: true }));
+  for (let i = 0; i < 20; i++) {
+    const wrong = wrongOnes(makeChoices(answer, [answer, ...lib('other', 20)], near));
+    assert.equal(wrong.length, 3);
+    assert.ok(wrong.every((c) => near.some((x) => x.artists[0] === c.artist)), `all from the same series: ${wrong.map((c) => c.artist)}`);
+    assert.ok(wrong.filter((c) => /うまぴょい/.test(c.title)).length <= 1, 'one version of a song at most');
+    assert.ok(!wrong.some((c) => /Size/.test(c.title)), 'no "(Game Size)" giving versions away');
+  }
+  // The artist's own songs still come first.
+  const own = [T('Own 1', 'X'), T('Own 2', 'X'), T('Own 3', 'X')];
+  const wrong = wrongOnes(makeChoices(answer, [answer], [...near, ...own]));
+  assert.deepEqual(wrong.map((c) => c.artist), Array(3).fill(answer.artists[0]));
+  assert.equal(cleanTitle('うまぴょい伝説 (TV Size)'), 'うまぴょい伝説');
+  assert.equal(cleanTitle('Song (Short Ver.)'), 'Song');
+});
+
 await test('a Japanese artist name still finds the artist on Deezer (via the English name)', async () => {
   const songs = await artistTracks({ title: 'Lemon', artists: ['米津玄師'], key: 'lemon|米津玄師' });
   assert.ok(songs.length >= 20, `found ${songs.length}`);
@@ -515,8 +536,21 @@ await test('big Deezer lists: blocks spread over the whole list, not always the 
   }
 });
 
+await test('a Deezer song that can’t be played any more is kept, to be found again by name', async () => {
+  const base = { id: 3059676091, title: 'Ma Meilleure Ennemie', artist: { name: 'Stromae' }, album: { title: 'Arcane', cover_xl: 'https://c/x.jpg' }, duration: 200 };
+  const ok = normalizeDeezerTrack({ ...base, readable: true, preview: 'https://p/1.mp3' });
+  assert.equal(ok.deezerId, 3059676091);
+  assert.equal(ok.preview, 'https://p/1.mp3');
+  const dead = normalizeDeezerTrack({ ...base, readable: false, preview: '' });
+  assert.ok(dead, 'not dropped');
+  assert.equal(dead.key, ok.key, 'the same song');
+  assert.equal(dead.title, 'Ma Meilleure Ennemie');
+  assert.equal(dead.deezerId, null, 'its dead id isn’t used to play it');
+  assert.equal(dead.preview, null);
+});
+
 await test('songs listed without a clip get one from their Deezer id', async () => {
-  const fav = (await deezerCollectionTracks('playlist', '181356951', { max: 3 }))[0]; // a Loved tracks playlist
+  const fav = (await deezerCollectionTracks('playlist', '181356951', { max: 20 })).find((t) => t.deezerId); // a Loved tracks playlist (a song still playable on Deezer)
   const hit = await resolvePreview({ ...fav, preview: null });
   assert.ok(hit?.preview?.startsWith('https://'));
   assert.equal(hit.deezerId, fav.deezerId);
@@ -559,6 +593,75 @@ await test('blends two players’ libraries into a full game', async () => {
   const v = room.view('p1');
   assert.equal(v.game.phase, 'countdown');
   assert.ok(v.game.choices.every((c) => !('correct' in c)));
+  room.destroy();
+});
+
+await test('the host picks 2, 4 or 6 answers per round', async () => {
+  const pool = Array.from({ length: 20 }, (_, i) => T(`Song ${i}`, `Artist ${i}`, { preview: `/media/c${i}.wav`, local: true }));
+  for (const n of [2, 4, 6]) {
+    const c = makeChoices(pool[0], pool, [], n);
+    assert.equal(c.length, n);
+    assert.equal(c.filter((x) => x.correct).length, 1);
+    assert.deepEqual(c.map((x) => x.id), [...'abcdef'.slice(0, n)]);
+    assert.equal(new Set(c.map((x) => x.title)).size, n, 'no title twice');
+  }
+  assert.equal(makeChoices(pool[0], pool).length, 4, '4 by default');
+
+  const libs = { p1: pool.slice(0, 10), p2: pool.slice(10) };
+  const room = new Room('CHO6', { emit: () => {}, spotifyFor: (pid) => ({ liked: async () => libs[pid], playlistTracks: async () => [] }) });
+  room.join({ id: 'p1', name: 'Ana', spotify: true }, 'p1');
+  room.join({ id: 'p2', name: 'Ben', spotify: true }, 'p2');
+  room.setSources('p1', { liked: true, likedTotal: 10, playlists: [] });
+  room.setSources('p2', { liked: true, likedTotal: 10, playlists: [] });
+  assert.equal(room.settings.choices, 4);
+  room.setSettings('p1', { choices: 5 }); // not an option
+  assert.equal(room.settings.choices, 4);
+  room.setSettings('p2', { choices: 2 }); // non-host: ignored
+  assert.equal(room.settings.choices, 4);
+  room.setSettings('p1', { choices: 6, rounds: 4 });
+  assert.equal(room.view('p2').settings.choices, 6, 'everyone sees the host’s pick');
+  await room.start('p1');
+  assert.equal(room.state, 'playing', room.notice || '');
+  for (const r of room.game.rounds) assert.equal(r.choices.length, 6);
+  room.destroy();
+});
+
+await test('option: answers show only the artists they share, no featured artists', async () => {
+  const c = (artists) => ({ artist: artists.join(', '), artists });
+  assert.deepEqual(sharedArtists([c(['Vianney', 'Zazie']), c(['Vianney']), c(['Vianney']), c(['Vianney', 'Kendji'])]), [['Vianney'], ['Vianney'], ['Vianney'], ['Vianney']], 'the feat on one answer is gone');
+  assert.deepEqual(sharedArtists([c(['A', 'B']), c(['B', 'A']), c(['A', 'B', 'C'])]), [['A', 'B'], ['A', 'B'], ['A', 'B']], 'all shared ones kept, same line on each');
+  assert.deepEqual(sharedArtists([c(['Stromae', 'Pomme']), c(['Angèle']), c(['Orelsan', 'Stromae'])]), [['Stromae'], ['Angèle'], ['Orelsan']], 'nothing shared: each one’s main artist');
+  assert.deepEqual(sharedArtists([{ artist: 'X, Y' }, { artist: 'X' }]), [['X'], ['X']], 'older rounds without the list');
+  assert.equal(withoutFeat('Ma Meilleure Ennemie ft. Coldplay'), 'Ma Meilleure Ennemie');
+  assert.equal(withoutFeat('Bad Habits feat Ed Sheeran'), 'Bad Habits');
+  assert.equal(withoutFeat('Feather'), 'Feather');
+  assert.equal(withoutFeat('Gift of a Friend'), 'Gift of a Friend');
+  // A "ft." version is the same song: never a wrong answer next to it.
+  const mme = T('Ma Meilleure Ennemie (from the series Arcane League of Legends)', 'Stromae');
+  const others = [T('Ma Meilleure Ennemie ft. Coldplay', 'Stromae'), T('carmen', 'Stromae'), T('Déclaration', 'Stromae'), T('Papaoutai', 'Stromae'), T('Santé', 'Stromae')];
+  for (let i = 0; i < 20; i++) assert.ok(!makeChoices(mme, [mme, ...others]).some((x) => !x.correct && /Meilleure/.test(x.title)), 'no other version of the answer');
+
+  const pool = [T('Song A', 'Band'), T('Song B', 'Band'), T('Song C', 'Band'), T('Song D', 'Band'), T('Song E', 'Band')].map((t, i) => ({ ...t, preview: `/media/d${i}.wav`, local: true }));
+  pool[0].artists = ['Band', 'Guest Star'];
+  pool[1].title = 'Song B ft. Someone';
+  const room = new Room('COMA', { emit: () => {}, spotifyFor: () => ({ liked: async () => pool, playlistTracks: async () => [] }), deezer: { ...DEEZER_NONE } });
+  room.join({ id: 'h', name: 'H', spotify: true }, 'h');
+  room.join({ id: 'g', name: 'G', spotify: true }, 'g');
+  room.setSources('h', { liked: true, likedTotal: 5, playlists: [] });
+  assert.equal(room.settings.commonArtists, true, 'on by default');
+  room.setSettings('g', { commonArtists: false });
+  assert.equal(room.settings.commonArtists, true, 'only the host changes it');
+  room.setSettings('h', { rounds: 5 });
+  await room.start('h');
+  assert.equal(room.state, 'playing', room.notice || '');
+  for (let i = 0; i < room.game.rounds.length; i++) {
+    room.game.index = i;
+    for (const ch of room.view('g').game.choices) {
+      assert.equal(ch.artist, 'Band', 'no Guest Star');
+      assert.ok(!/ft\./.test(ch.title), ch.title);
+    }
+  }
+  assert.ok(room.game.rounds.some((r) => r.choices.some((ch) => ch.artist === 'Band, Guest Star')), 'the song itself keeps its artists');
   room.destroy();
 });
 
@@ -959,7 +1062,7 @@ await test('“Best of”: the newer awards (average, last second, own goal, com
   assert.equal(new Set(list.map((h) => h.key)).size, list.length, 'no award twice');
 });
 
-await test('points: 1000 for instant, 500 at the buzzer, no bonus at 6.7 s', () => {
+await test('points: 1000 for instant, 350 at the buzzer, no bonus at 6.7 s', () => {
   const room = new Room('PTS1', { emit: () => {}, spotifyFor: () => null, deezer: { ...DEEZER_NONE } });
   for (const id of ['a', 'b', 'c']) room.join({ id, name: id.toUpperCase(), spotify: false }, id);
   const choices = [{ id: 'r', correct: true }, { id: 'w', correct: false }];
@@ -970,13 +1073,19 @@ await test('points: 1000 for instant, 500 at the buzzer, no bonus at 6.7 s', () 
   room.game.startedAt = Date.now() - 6700;
   room.answer('a', 'r'); // 6.7 s
   room.answer('c', 'w');
-  const plain = (x) => Math.round(1000 - 500 * (x.ms / 15000));
+  const plain = (x) => Math.round(1000 - 650 * (x.ms / 15000));
   const [a, b, c] = ['a', 'b', 'c'].map((id) => room.game.answers.get(id));
   assert.equal(a.points, plain(a), `6.7 s scores normally: ${a.ms} ms → ${a.points}`);
   assert.equal(b.points, plain(b));
   assert.ok(b.points > a.points, 'the faster right answer scores more');
   assert.equal(c.points, 0, 'a wrong answer scores nothing');
   assert.equal('sixSeven' in a, false);
+  // The ends: instant and at the buzzer (or later: never under 350).
+  for (const [ms, want] of [[0, 1000], [15000, 350], [16000, 350], [7500, 675]]) {
+    room.game = { rounds: [{ choices, track: T('Song', 'Artist'), owners: ['a'] }], index: 0, phase: 'question', answers: new Map(), startedAt: Date.now() - ms, deadline: 0 };
+    room.answer('a', 'r');
+    assert.ok(Math.abs(room.game.answers.get('a').points - want) <= 1, `${ms} ms → ${room.game.answers.get('a').points}, want ${want}`);
+  }
   room.destroy();
 });
 
@@ -1011,7 +1120,8 @@ await test('songs from files: clips and covers are checked, stored once, named b
   assert.equal(kindOf('text/html'), null);
   // What a browser sends → what's kept.
   assert.deepEqual(cleanLocalSong({ clip: id, cover, title: '  Midnight\n City ', artist: 'M83', album: 'Hurry Up' }, store),
-    { clip: id, cover, title: 'Midnight City', artist: 'M83', album: 'Hurry Up' });
+    { clip: id, cover, title: 'Midnight City', artist: 'M83', album: 'Hurry Up', folder: null });
+  assert.equal(cleanLocalSong({ clip: id, title: 'X', folder: ' Anime\n OSTs ' }, store).folder, 'Anime OSTs', 'the folder it came from is kept');
   assert.equal(cleanLocalSong({ clip: id, cover: 'f'.repeat(32), title: 'X', artist: '' }, store).cover, null, 'cover not uploaded: none');
   assert.equal(cleanLocalSong({ clip: id, title: 'X' }, store).artist, 'Unknown artist');
   assert.equal(cleanLocalSong({ clip: 'a'.repeat(32), title: 'X' }, store), null, 'clip never uploaded');
@@ -1093,6 +1203,19 @@ await test('a player’s songs from files: added once, in the game with their ow
   assert.equal(room.view('h').players.find((p) => p.id === 'g').local.songs, undefined, 'the others see a count');
   assert.equal(room.localOf('g').length, 6);
   room.removeLocal('g', mine.songs[0].key);
+  assert.equal(room.localOf('g').length, 5);
+  // On the left, by the folder they came from (songs picked one by one: one "files" entry).
+  room.addLocal('g', [
+    { clip: '7'.repeat(32), cover: 'c'.repeat(32), title: 'Anime 1', artist: 'A', folder: 'Anime' },
+    { clip: '8'.repeat(32), cover: null, title: 'Anime 2', artist: 'A', folder: 'Anime' },
+    { clip: '9'.repeat(32), cover: null, title: 'Rap 1', artist: 'R', folder: 'Rap' },
+    { clip: 'a'.repeat(32), cover: null, title: 'Picked 1', artist: 'P', album: 'Some Album' }, // picked one by one: its album
+    { clip: 'b'.repeat(32), cover: null, title: 'Picked 2', artist: 'P', album: 'Anime', folder: 'Rap' }, // the album wins over the folder
+  ]);
+  assert.deepEqual(room.view('h').players.find((p) => p.id === 'g').local.folders.map((x) => [x.name, x.count, !!x.image]),
+    [[null, 5, false], ['Anime', 3, true], ['Rap', 1, false], ['Some Album', 1, false]], 'by album; no album: by folder; others see them too');
+  assert.deepEqual(room.localOf('g').filter((x) => x.folder).map((x) => x.folder), ['Anime', 'Anime', 'Rap', 'Rap'], 'remembered with their folder');
+  for (const x of room.localOf('g').filter((t) => t.folder || t.album)) room.removeLocal('g', room.view('g').players.find((p) => p.id === 'g').local.songs.find((t) => t.title === x.title).key);
   assert.equal(room.localOf('g').length, 5);
   room.setSettings('h', { rounds: 6 });
   await room.start('h');
@@ -1230,7 +1353,7 @@ await test('“Only songs in common”: only songs at least two players have (in
   room.destroy();
 });
 
-await test('reactions: during the reveal only, to everyone at once, as many as players like', async () => {
+await test('reactions: once you’ve answered and at the reveal, to everyone at once (also those still guessing), as many as players like', async () => {
   const sent = [];
   const songs = lib('x', 10).map((x, i) => ({ ...x, deezerId: 1 + i, preview: 'https://clip' }));
   const room = new Room('REAC', { emit: (sid, ev, data) => ev === 'room:reaction' && sent.push([sid, data]), spotifyFor: () => ({ playlistTracks: async () => songs, likedAmong: async () => new Set() }), deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n, romanizeTitle: async (x) => x });
@@ -1240,33 +1363,40 @@ await test('reactions: during the reveal only, to everyone at once, as many as p
   assert.equal(room.react('g', '🔥'), false, 'not in the lobby');
   room.setSettings('h', { rounds: 3 });
   await room.start('h');
-  assert.equal(room.react('g', '🔥'), false, 'not while guessing');
-  room.game.phase = 'question';
-  room.reveal();
-  assert.equal(room.react('g', '🍕'), false, 'only the emojis on offer');
+  assert.equal(room.game.phase, 'countdown');
+  assert.deepEqual(room.view('g').game.reactions, [], 'none during the countdown');
+  room.openQuestion();
   const offered = room.view('g').game.reactions.map(([e]) => e);
   assert.equal(offered.length, REACTIONS_SHOWN);
+  assert.deepEqual(room.view('h').game.reactions.map(([e]) => e), offered, 'the same for everyone (also those still guessing: they see the others’)');
   assert.ok(offered.every((e) => REACTION_POOL.some(([x]) => x === e)), 'picked from the pool');
+  assert.equal(room.react('g', offered[0]), false, 'not before answering');
+  room.answer('g', room.game.rounds[0].choices[0].id);
+  assert.equal(room.game.phase, 'question', 'H is still guessing');
+  assert.equal(room.react('g', '🍕'), false, 'only the emojis on offer');
   const notNow = REACTION_POOL.map(([e]) => e).find((e) => !offered.includes(e));
   assert.equal(room.react('g', notNow), false, 'only the ones offered this time');
-  assert.equal(room.react('g', offered[0]), true);
-  assert.deepEqual(sent.map(([sid]) => sid).sort(), ['sock-g', 'sock-h'], 'everyone sees it');
+  assert.equal(room.react('g', offered[0]), true, 'once answered: yes, while the others guess');
+  assert.deepEqual(sent.map(([sid]) => sid).sort(), ['sock-g', 'sock-h'], 'everyone sees it, also H who hasn’t answered');
   assert.deepEqual(sent[0][1], { from: 'g', emoji: offered[0] });
+  assert.equal(room.react('h', offered[1]), false, 'H hasn’t answered yet');
   let ok = 0;
   for (let i = 0; i < 100; i++) ok += room.react('g', offered[1]) ? 1 : 0;
   assert.equal(ok, 100, 'no limit');
-  assert.equal(room.react('h', offered[2]), true, 'others still can');
-  // Every reveal: new ones, at random, the same for everyone.
+  room.reveal();
+  assert.deepEqual(room.view('h').game.reactions.map(([e]) => e), offered, 'the same ones until the reveal ends');
+  assert.equal(room.react('h', offered[2]), true, 'at the reveal, everyone can, answered or not');
+  // Every song: new ones, at random, the same for everyone.
   const sets = new Set();
   for (let i = 0; i < 6; i++) {
-    room.game.phase = 'question';
-    room.reveal();
+    room.game.phase = 'countdown';
+    room.openQuestion();
     const mine = room.view('h').game.reactions;
     assert.deepEqual(room.view('g').game.reactions, mine, 'the same for everyone');
     assert.equal(new Set(mine.map(([e]) => e)).size, REACTIONS_SHOWN, 'no emoji twice');
     sets.add(mine.map(([e]) => e).join(''));
   }
-  assert.ok(sets.size > 1, 'they change from one reveal to the next');
+  assert.ok(sets.size > 1, 'they change from one song to the next');
   room.destroy();
 });
 
@@ -2464,6 +2594,8 @@ await test('the host signs its game addresses; its id checks out with browser cr
   const again = createRememberStore(file); // a restart
   assert.equal(again.hostId, store.hostId, 'same host id after a restart');
   assert.equal(again.find(k).auth.refreshToken, 'R2', 'refreshed tokens were kept');
+  again.set(id, 'translate', false);
+  assert.equal(again.find(k).translate, false, 'the Japanese names switch comes back too');
   again.forget(id);
   again.flush();
   assert.equal(createRememberStore(file).find(k), null);

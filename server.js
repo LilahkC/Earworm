@@ -143,7 +143,9 @@ const playerInfo = (s) => ({
 
 function refreshPlayerInRooms(s) {
   const room = s.roomCode && rooms.get(s.roomCode);
-  if (room) room.updatePlayer(s.playerId, { name: playerInfo(s).name, avatar: playerInfo(s).avatar, spotify: !!s.spotify });
+  if (!room) return;
+  const { name, avatar, spotify } = playerInfo(s);
+  room.updatePlayer(s.playerId, { name, avatar, spotify });
 }
 
 // ---------- http ----------
@@ -450,17 +452,24 @@ io.on('connection', (socket) => {
     r.restoreLocal(s.playerId, (s.savedLocal || []).map((x) => cleanLocalSong(x, localStore)).filter(Boolean)); // and their songs from files
     ack?.({ ok: true, code: r.code });
   };
-  // Keep this player's Deezer music for next time (after each change).
-  const keepDeezer = () => {
+  // Keeps one of this player's choices for next time (after each change): what the room has
+  // (read with its getter), in the session (as `saved`) and remembered (as `field`).
+  const keeper = (field, saved, read) => () => {
     if (!room) return;
-    s.savedDeezer = room.deezerOf(s.playerId);
-    remember.set(s.rememberId, 'deezer', s.savedDeezer);
+    s[saved] = room[read](s.playerId);
+    remember.set(s.rememberId, field, s[saved]);
   };
+  // Keep this player's Deezer music for next time (after each change).
+  const keepDeezer = keeper('deezer', 'savedDeezer', 'deezerOf');
 
-  const keepLocal = () => {
-    if (!room) return;
-    s.savedLocal = room.localOf(s.playerId);
-    remember.set(s.rememberId, 'local', s.savedLocal);
+  const keepLocal = keeper('local', 'savedLocal', 'localOf');
+
+  // Socket requests with an answer: false (and nothing more to do) without an answer to send or
+  // outside a room, where the answer says so.
+  const inRoom = (ack) => {
+    if (typeof ack !== 'function') return false;
+    if (!room) ack({ ok: false, error: 'Join a room first.' });
+    return !!room;
   };
 
   socket.on('room:create', ({ name } = {}, ack) => enter(createRoom(), name, ack));
@@ -502,14 +511,12 @@ io.on('connection', (socket) => {
 
   socket.on('sources:set', (sources) => room?.setSources(s.playerId, sources));
   socket.on('pasted:add', ({ text } = {}, ack) => {
-    if (typeof ack !== 'function') return;
-    if (!room) return ack({ ok: false, error: 'Join a room first.' });
+    if (!inRoom(ack)) return;
     ack(room.addPasted(s.playerId, String(text || '').slice(0, 400_000)));
   });
   socket.on('pasted:clear', () => room?.clearPasted(s.playerId));
   socket.on('deezer:add', async ({ text } = {}, ack) => {
-    if (typeof ack !== 'function') return;
-    if (!room) return ack({ ok: false, error: 'Join a room first.' });
+    if (!inRoom(ack)) return;
     try {
       const result = await room.addDeezer(s.playerId, String(text || '').slice(0, 2000));
       if (result.ok) keepDeezer();
@@ -519,8 +526,7 @@ io.on('connection', (socket) => {
     }
   });
   socket.on('deezer:refresh', async (_data, ack) => {
-    if (typeof ack !== 'function') return;
-    if (!room) return ack({ ok: false, error: 'Join a room first.' });
+    if (!inRoom(ack)) return;
     const result = await room.refreshDeezer(s.playerId).catch(() => ({ ok: false, error: 'Deezer didn’t answer. Try again in a moment.' }));
     if (result.ok) keepDeezer();
     ack(result);
@@ -534,11 +540,7 @@ io.on('connection', (socket) => {
     keepDeezer(); // "Remove" also forgets it
   });
   // Songs the player leaves out of their lists (and puts back).
-  const keepExcluded = () => {
-    if (!room) return;
-    s.savedExcluded = room.excludedOf(s.playerId);
-    remember.set(s.rememberId, 'excluded', s.savedExcluded);
-  };
+  const keepExcluded = keeper('excluded', 'savedExcluded', 'excludedOf');
   socket.on('song:exclude', ({ key, out = true } = {}) => {
     room?.setExcluded(s.playerId, String(key || ''), out !== false);
     keepExcluded();
@@ -553,8 +555,7 @@ io.on('connection', (socket) => {
   });
   // Songs from the player's own files: the clips are uploaded first (/api/local/file).
   socket.on('local:add', ({ songs } = {}, ack) => {
-    if (typeof ack !== 'function') return;
-    if (!room) return ack({ ok: false, error: 'Join a room first.' });
+    if (!inRoom(ack)) return;
     const clean = (Array.isArray(songs) ? songs : []).slice(0, 50).map((x) => cleanLocalSong(x, localStore)).filter(Boolean);
     if (!clean.length) return ack({ ok: false, error: 'That song’s clip didn’t arrive. Try again.' });
     const result = room.addLocal(s.playerId, clean);
@@ -588,14 +589,12 @@ io.on('connection', (socket) => {
   // Clock sync: browsers measure round trips to know the server's time to a few ms.
   socket.on('time:ping', (ack) => typeof ack === 'function' && ack(Date.now()));
   socket.on('track:like', async ({ index, like = true } = {}, ack) => {
-    if (typeof ack !== 'function') return;
-    if (!room) return ack({ ok: false, error: 'Join a room first.' });
+    if (!inRoom(ack)) return;
     ack(await room.likeTrack(s.playerId, Number(index), like !== false));
   });
   // ♥ with the Deezer extension: the song's Deezer id (the extension saves it in the player's own tab).
   socket.on('track:deezer', async ({ index } = {}, ack) => {
-    if (typeof ack !== 'function') return;
-    ack(room ? await room.deezerIdOf(Number(index)) : { ok: false, error: 'Join a room first.' });
+    if (inRoom(ack)) ack(await room.deezerIdOf(Number(index)));
   });
   socket.on('game:lobby', () => room?.backToLobby(s.playerId));
   socket.on('night:end', () => room?.endNight(s.playerId));

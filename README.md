@@ -11,10 +11,10 @@ A multiplayer guess-the-song game. Everyone brings their music (Spotify, Deezer,
 - **↻ Refresh:** made a playlist on Spotify or Deezer while in the room? Refresh reads your lists again: new playlists show up, picked ones get their new size.
 - **Leave songs out:** open any of your lists (**Songs**) and untick the songs you don't want in the game.
 - **Fair blend:** every player gets the same number of rounds (10 rounds, 2 players → 5 each), drawn at random and mixed.
-- **Tricky choices:** the wrong answers come from the same album or artist.
+- **Tricky choices:** the wrong answers come from the same album or artist. The host picks 2, 4 or 6 answers per song; everyone sees the host's settings, but only the host can change them. Option **Shared artists only**: the answers show only the artists they all have, so a featured artist on one gives nothing away.
 - **Speed round (option):** hear only 1, 3 or 5 seconds of each song, twice, then the whole clip at the answer.
 - **Only songs in common (option):** a game made only of songs at least two players have.
-- **Reactions:** send an emoji during the answer; it floats up everyone's screen. Each answer offers 8 picked at random from every emoji Windows can draw (1,647).
+- **Reactions:** send an emoji once you've answered, or at the answer; it floats up everyone's screen, also for players still guessing. Each song offers 8 picked at random from every emoji Windows can draw (1,647).
 - **Chat:** talk with the room before the game (in the lobby) and during it (the box at the bottom right, which you can hide).
 - **Japanese translated:** Japanese titles in romaji and artists' names in English. Each player chooses for themselves (lobby switch, or **あ → Romaji** in game); on by default and remembered.
 - **Tonight's scoreboard:** points add up over every game played in the room; the host ends the night to crown the champion, with a **Best of the night** (fastest answer, longest streak, hardest song… over every game).

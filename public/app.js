@@ -10,6 +10,7 @@ const socket = io({ autoConnect: false });
 
 const S = {
   openLists: new Set(), // players whose list names are shown in the lobby
+  moreOpts: true, // the settings card's "More options": open until the player folds it
   me: null, // { playerId, name, spotify, spotifyConfigured }
   room: null, // latest room:state
   library: null, // { likedTotal, playlists }
@@ -29,6 +30,9 @@ const S = {
 const ROUND_OPTIONS = [5, 10, 15, 20]; // quick picks; any number up to MAX_ROUNDS can be typed
 const MAX_ROUNDS = 50;
 const TIME_OPTIONS = [10, 15, 20, 30];
+const CHOICE_OPTIONS = [2, 4, 6]; // answers per round
+// One colour per answer: the four of the theme, then two more for 6-answer games.
+const CHOICE_COLORS = [...PALETTE, '#ffb347', '#ff8ad8'];
 const COLORS = ['#d4ff3a', '#ff5d73', '#5ce1e6', '#ffb347', '#b18cff', '#7dffa1', '#ff8fd8', '#ffe45c'];
 const CHART_COLOR = '#8c7fa3';
 
@@ -139,24 +143,31 @@ const kickButton = (p) =>
     : '';
 
 const myPlayer = () => S.room?.players.find((p) => p.id === S.room.you);
+/** The game on screen, while one plays (null in the lobby, while loading and at the end). */
+function liveGame() {
+  return S.room?.state === 'playing' ? S.room.game : null;
+}
+/** Players, best score first. */
+function byScore(players) {
+  return [...players].sort((a, b) => b.score - a.score);
+}
 const isHost = () => S.room && S.room.hostId === S.room.you;
 const logo = () => `<a class="logo" href="/" data-action="home"><span class="logo-disc" aria-hidden="true"></span>Earworm</a>`;
 
 function sourceSummary(p) {
-  const own = [];
   const left = p.excludedCount ? ` · ${plural(p.excludedCount, 'song')} left out` : '';
-  return sourceSummaryBase(p, own) + left;
+  return musicSummary(p) + left;
 }
-function sourceSummaryBase(p, own) {
+function musicSummary(p) {
+  const own = [];
   if (p.local?.count) own.push(plural(p.local.count, 'song') + ' from files');
   if (p.pasted?.count) own.push(plural(p.pasted.count, 'pasted song'));
   if (p.deezer?.picks?.length) own.push(`${plural(p.deezer.picks.length, 'Deezer list')}`);
   if (!p.spotify) return own.length ? `Guest · ${own.join(' + ')} · ~${fmt(p.estimate)} songs` : 'Guest · no songs added yet';
-  const parts = own;
-  if (p.sources.liked) parts.push('Liked Songs');
-  if (p.sources.playlists.length) parts.push(plural(p.sources.playlists.length, 'playlist'));
-  if (!parts.length) return 'Spotify linked · nothing picked yet';
-  return `${parts.join(' + ')} · ~${fmt(p.estimate)} songs`;
+  if (p.sources.liked) own.push('Liked Songs');
+  if (p.sources.playlists.length) own.push(plural(p.sources.playlists.length, 'playlist'));
+  if (!own.length) return 'Spotify linked · nothing picked yet';
+  return `${own.join(' + ')} · ~${fmt(p.estimate)} songs`;
 }
 
 // ---------------------------------------------------------------- views
@@ -337,6 +348,12 @@ function appBar() {
   </header>`;
 }
 
+/** The song's emojis: everyone sees what's sent; the buttons show once you've answered, and at the reveal. */
+function reactionsRow(g) {
+  if (!g.reactions?.length) return '';
+  return `<div class="reactions" role="group" aria-label="React (everyone sees it)">${g.reactions.map(([e, name]) => `<button type="button" class="react-btn" data-action="react" data-emoji="${e}" aria-label="${name}" title="${name}">${e}</button>`).join('')}</div>`;
+}
+
 /** The one main action of the screen, always at the bottom. */
 function actionBar(status, buttons) {
   return `<div class="actionbar-space" aria-hidden="true"></div>
@@ -357,7 +374,10 @@ function listsOf(p) {
   for (const pl of p.spotify ? p.sources.playlists : []) out.push({ name: pl.name, via: 'Spotify', image: pl.image, n: pl.total, open: { source: 'spotify', id: pl.id } });
   for (const x of p.deezer?.picks || []) out.push({ name: x.loved ? 'Loved tracks' : x.name, via: 'Deezer', image: x.loved ? null : x.image, cls: x.loved ? 'dz-loved' : '', icon: x.loved ? '♥' : '♫', n: x.total, open: { source: 'deezer', kind: x.kind || 'playlist', id: x.id } });
   if (p.pasted?.count) out.push({ name: 'Pasted songs', via: 'Spotify', image: p.pasted.image, icon: '📋', n: p.pasted.count, open: p.pasted.status === 'ready' ? { source: 'pasted' } : null });
-  if (p.local?.count) out.push({ name: 'Songs from files', via: 'Files', image: p.local.image, icon: '📁', n: p.local.count });
+  // One per folder they came from; songs picked one by one: "Songs from files".
+  for (const f of p.local?.count ? p.local.folders || [{ name: null, count: p.local.count, image: p.local.image }] : []) {
+    out.push({ name: f.name || 'Songs from files', via: 'Files', image: f.image, icon: '📁', n: f.count });
+  }
   return out;
 }
 
@@ -408,6 +428,23 @@ function nightBoard(standings) {
       <span class="nn">${esc(t.name)}<small class="muted">${[t.wins ? `🏆 ${plural(t.wins, 'win')}` : '', plural(t.games, 'game')].filter(Boolean).join(' · ')}</small></span>
       <span class="np">${fmt(t.points)}<small class="muted"> pts</small></span>
     </li>`).join('')}</ol>`;
+}
+
+/**
+ * A button that asks once more: the first click sets S[flag] for 5 s (the button reads "Sure?"),
+ * then calls afterAsk; a second click in that time returns true.
+ */
+function confirmTwice(flag, afterAsk) {
+  clearTimeout(S[`${flag}Timer`]);
+  if (S[flag]) {
+    S[flag] = false;
+    return true;
+  }
+  S[flag] = true;
+  S[`${flag}Timer`] = setTimeout(() => { S[flag] = false; render(); }, 5000);
+  render();
+  afterAsk?.();
+  return false;
 }
 
 /** Host only: ends the night (asks once more first: it starts the scoreboard again from zero). */
@@ -735,8 +772,6 @@ function localTab(me) {
         ${folders ? '<button class="btn btn-small btn-ghost" data-action="local-folder">Choose a folder</button>' : ''}
         <span class="small muted">or drop them here</span>
       </div>
-      <input type="file" id="local-files" multiple accept="${LOCAL_ACCEPT}" hidden>
-      ${folders ? '<input type="file" id="local-folder" webkitdirectory multiple hidden>' : ''}
     </div>
     ${job ? `<div class="local-progress" role="status">
         <div class="row"><span class="spacer small">Adding ${Math.min(job.done + 1, job.total)} of ${job.total}${job.current ? ` · <span class="muted">${esc(job.current)}</span>` : ''}</span>
@@ -897,6 +932,15 @@ function setSongOut(key, out) {
   socket.emit('song:exclude', { key, out });
 }
 
+// The two file pickers ("Choose files", "Choose a folder") live outside the page that render()
+// redraws. The lobby is redrawn whenever anything changes (someone joins, gets ready, chats…): a
+// picker redrawn while its window was open got the files on a removed element, and they were lost.
+document.body.appendChild(Object.assign(document.createElement('div'), {
+  id: 'pickers',
+  hidden: true,
+  innerHTML: `<input type="file" id="local-files" multiple accept="${LOCAL_ACCEPT}"><input type="file" id="local-folder" webkitdirectory multiple>`,
+}));
+
 // Files waiting to be added, one at a time (each file is read whole to cut its clip).
 const LOCAL = { queue: [], job: null, skipped: [], stop: false };
 
@@ -967,7 +1011,7 @@ function submitRounds(text) {
 const START_LABEL = { intro: 'From the start', middle: 'Mid-song', random: 'Random' };
 const COMMON_LABEL = { mix: 'Saved for last', first: 'A few first', only: 'Only those' };
 
-/** Step 2: the game settings (the host changes them; the others see a summary), and the blend. */
+/** Step 2: the game settings (the host changes them; the others see the same controls, locked), and the blend. */
 function settingsCard(r, host) {
   // Players still reconnecting don't bring songs to the next game.
   const contributors = r.players.filter((p) => p.connected && hasMusic(p));
@@ -975,8 +1019,10 @@ function settingsCard(r, host) {
   const useCharts = r.settings.charts || !contributors.length;
   if (useCharts) parts.push({ id: 'charts', name: 'Top Charts', n: 100 });
   const st = r.settings;
-  const seg = (key, label, opts, text = (o) => o) => `<div class="seg" role="group" aria-label="${label}">${opts.map((o) => `<button id="set-${key}-${o}" aria-pressed="${st[key] === o}" class="${st[key] === o ? 'on' : ''}" data-action="setting" data-key="${key}" data-value="${o}">${text(o)}</button>`).join('')}</div>`;
-  const tog = (key, label) => `<button id="set-${key}" class="toggle ${st[key] ? 'on' : ''}" role="switch" aria-label="${label}" aria-checked="${st[key]}" data-action="setting" data-key="${key}" data-value="${!st[key]}"></button>`;
+  // Everyone sees the host's choices; only the host can press them.
+  const lock = host ? '' : 'disabled';
+  const seg = (key, label, opts, text = (o) => o) => `<div class="seg" role="group" aria-label="${label}">${opts.map((o) => `<button id="set-${key}-${o}" aria-pressed="${st[key] === o}" class="${st[key] === o ? 'on' : ''}" data-action="setting" data-key="${key}" data-value="${o}" ${lock}>${text(o)}</button>`).join('')}</div>`;
+  const tog = (key, label) => `<button id="set-${key}" class="toggle ${st[key] ? 'on' : ''}" role="switch" aria-label="${label}" aria-checked="${st[key]}" data-action="setting" data-key="${key}" data-value="${!st[key]}" ${lock}></button>`;
 
   const here = r.players.filter((p) => p.connected);
   const onClips = here.filter((p) => p.audio !== 'spotify' && p.audio !== 'deezer');
@@ -1002,28 +1048,24 @@ function settingsCard(r, host) {
   const extras = [
     ['charts', 'Mix in the Top Charts', 'Top Charts mixed in'],
     ['noRepeats', 'Avoid songs already played in this room', 'No repeats'],
+    ['commonArtists', 'Answers show only the artists they all share (no featured artists)', 'Shared artists only'],
   ];
   // Songs at least two players have: saved for last (each player's own songs go first), a few first, or nothing else.
   const common = st.sharedOnly ? 'only' : st.preferShared ? 'first' : 'mix';
-  const commonSeg = `<div class="seg" role="group" aria-label="Songs in common">${Object.entries(COMMON_LABEL).map(([o, text]) => `<button id="set-common-${o}" aria-pressed="${common === o}" class="${common === o ? 'on' : ''}" data-action="set-common" data-value="${o}">${text}</button>`).join('')}</div>`;
+  const commonSeg = `<div class="seg" role="group" aria-label="Songs in common">${Object.entries(COMMON_LABEL).map(([o, text]) => `<button id="set-common-${o}" aria-pressed="${common === o}" class="${common === o ? 'on' : ''}" data-action="set-common" data-value="${o}" ${lock}>${text}</button>`).join('')}</div>`;
   const extraOn = [common === 'only' ? 'Only songs in common' : common === 'first' ? 'Songs in common first' : null, ...extras.filter(([k]) => st[k]).map(([, , short]) => short)].filter(Boolean);
-  const controls = host
-    ? `<div class="settings">
+  const controls = `<div class="settings ${host ? '' : 'locked'}">
         <div class="setting"><span>Songs</span><span class="rounds-pick">${seg('rounds', 'Number of songs', ROUND_OPTIONS)}${roundsBox(r, host)}</span></div>
         <div class="setting"><span>Time to answer</span>${seg('roundTime', 'Time to answer', TIME_OPTIONS, (o) => `${o}s`)}</div>
+        <div class="setting"><span>Answers to pick from</span>${seg('choices', 'Answers to pick from', CHOICE_OPTIONS)}</div>
         <div class="setting"><span>Songs start</span>${seg('startAt', 'Where songs start', ['intro', 'middle', 'random'], (o) => START_LABEL[o])}</div>
         <div class="setting"><span>Speed round <small class="muted">a few seconds, twice</small></span>${seg('speed', 'Speed round: seconds heard, twice', [0, 1, 3, 5], (o) => (o ? `${o}s` : 'Off'))}</div>
         <button class="fold ${S.moreOpts ? 'open' : ''}" data-action="more-opts" aria-expanded="${!!S.moreOpts}"><span><b>More options</b> · ${extraOn.join(', ') || 'songs in common, Top Charts, no repeats'}</span></button>
         ${S.moreOpts ? `<div class="setting"><span>Songs in common</span>${commonSeg}</div>${extras.map(([k, label]) => `<div class="setting"><span>${label}</span>${tog(k, label)}</div>`).join('')}` : ''}
-      </div>`
-    : `<div class="summary-line">
-        <span>${plural(st.rounds, 'song')}</span><span>${st.roundTime} s to answer</span><span>${START_LABEL[st.startAt] || st.startAt}${st.startAt === 'random' ? ' start' : ''}</span>
-        ${st.speed ? `<span>⚡ Speed round ${st.speed} s ×2</span>` : ''}
-        ${extraOn.map((short) => `<span>${short}</span>`).join('')}
       </div>`;
 
   return `<section class="card glass settings-card">
-    <div class="row"><span class="step" aria-hidden="true">2</span><h2 class="h3">${host ? 'Game settings' : 'The game'}</h2><span class="spacer"></span>
+    <div class="row"><span class="step" aria-hidden="true">2</span><h2 class="h3">Game settings</h2><span class="spacer"></span>
       <span class="small muted">${host ? 'Only you can change these' : 'The host picks these'}</span></div>
     ${controls}
     <div class="setting just-me"><span>Japanese songs in romaji, artists’ names in English <small class="muted">just for you</small></span>${jpToggle(r)}</div>
@@ -1053,7 +1095,7 @@ function viewLoading() {
 
 /** `gained`: show what everyone won this round (the whole reveal); `counting`: animate it (the reveal's first draw only). */
 function ranking(players, { gained = false, counting = false, showAnswered = false } = {}) {
-  const sorted = [...players].sort((a, b) => b.score - a.score);
+  const sorted = byScore(players);
   return `<ul class="ranking">${sorted.map((p, i) => `
     <li class="rank ${p.id === S.room.you ? 'me' : ''} ${i === 0 && p.score > 0 ? 'lead' : ''}" data-id="${esc(p.id)}" style="${p.connected ? '' : 'opacity:.5'}">
       <span class="pos">${i === 0 && p.score > 0 ? '👑' : i + 1}</span>${avatar(p, 'sm')}
@@ -1093,7 +1135,7 @@ function progressRow(g, extra = '') {
 
 /** Phones: your place and points on one line, above everything. */
 function rankStrip(r, reveal) {
-  const sorted = [...r.players].sort((a, b) => b.score - a.score);
+  const sorted = byScore(r.players);
   const i = sorted.findIndex((p) => p.id === r.you);
   if (i < 0) return '';
   const me = sorted[i];
@@ -1160,8 +1202,7 @@ function viewGame(fresh) {
           ${holdersLine(reveal.holders)}
         </div>
         <div class="save-row">${saveButton(t, g.index)}</div>
-      </div>
-      <div class="reactions" role="group" aria-label="React (everyone sees it)">${(g.reactions || []).map(([e, name]) => `<button type="button" class="react-btn" data-action="react" data-emoji="${e}" aria-label="${name}" title="${name}">${e}</button>`).join('')}</div>`;
+      </div>`;
   } else {
     top = `<div class="card glass stage">
         <div class="tt-slot tt-stage" data-turntable></div>
@@ -1182,7 +1223,9 @@ function viewGame(fresh) {
     // Who picked this one: at the reveal, and live once you've answered yourself.
     const pickers = (c.pickedBy || []).map((id) => r.players.find((p) => p.id === id)).filter(Boolean);
     const state = reveal ? (c.correct ? ', correct answer' : c.id === mine ? ', your answer, wrong' : '') : c.id === mine ? ', your answer' : '';
-    return `<button class="choice ${cls}" id="choice-${c.id}" style="--c:${PALETTE[i % PALETTE.length]};animation-delay:${i * 70}ms" data-action="answer" data-id="${c.id}" aria-pressed="${c.id === mine}"
+    // The slot never moves: it takes the hover and the press, so the lift and the squeeze of the
+    // button inside can't pull its edge out from under the pointer.
+    return `<div class="choice-slot" data-action="answer" data-id="${c.id}"><button class="choice ${cls}" id="choice-${c.id}" style="--c:${CHOICE_COLORS[i % CHOICE_COLORS.length]};animation-delay:${i * 70}ms" data-action="answer" data-id="${c.id}" aria-pressed="${c.id === mine}"
       aria-label="${c.id.toUpperCase()}: ${esc(c.title)} by ${esc(c.artist)}${state}" aria-keyshortcuts="${i + 1}"
       ${reveal || mine ? 'aria-disabled="true"' : ''}>
       <span class="letter" aria-hidden="true">${c.id.toUpperCase()}</span>
@@ -1190,7 +1233,7 @@ function viewGame(fresh) {
       <span class="ct">${esc(c.title)}</span>
       <span class="ca">${esc(c.artist)}</span>
       ${c.pickedBy ? `<span class="pickers">${pickers.map((p) => `<span class="picker ${isNew(`pk${roundKey}`, `${c.id}:${p.id}`) ? 'pop' : ''}" title="${esc(p.name)}: ${ordinal(p.answerRank)}, ${secs(p.answerMs)}">${avatar(p, 'sm')}<small>${p.answerRank === 1 ? '⚡' : ''}${secs(p.answerMs)}</small></span>`).join('')}</span>` : ''}
-    </button>`;
+    </button></div>`;
   }).join('');
 
   return `${appBar()}
@@ -1199,8 +1242,9 @@ function viewGame(fresh) {
     <div class="game-main">
       ${progressRow(g, reveal ? '<span class="next muted small" data-next></span>' : '')}
       ${rankStrip(r, !!reveal)}
+      ${reveal || mine ? reactionsRow(g) : '' /* once you've answered, then at the reveal: in the same spot, above the card that changes size */}
       ${top}
-      <div class="choices">${choices}</div>
+      <div class="choices n${g.choices.length}">${choices}</div>
     </div>
     <aside class="card glass ranking-card">
       <div class="row"><h2 class="h3">Ranking</h2><span class="spacer"></span><span class="small muted">${reveal ? 'this round' : `${answeredCount} of ${here.length} answered`}</span></div>
@@ -1229,7 +1273,7 @@ function bestOfView(list, fresh, title = 'Best of the game') {
 
 function viewFinal(fresh) {
   const r = S.room;
-  const sorted = [...r.players].sort((a, b) => b.score - a.score);
+  const sorted = byScore(r.players);
   const [p1, p2, p3] = sorted;
   const hostName = r.players.find((p) => p.id === r.hostId)?.name || 'the host';
   const place = (p, n) => (p
@@ -1256,9 +1300,7 @@ function viewFinal(fresh) {
       <p class="muted small" style="margin:6px 0 0">Liked one? Open it in Spotify.</p>
       <ul class="track-grid">${r.final.tracks.map((t, i) => `
         <li style="animation-delay:${fresh ? i * 60 : 0}ms" class="${fresh ? 'enter' : ''}">
-          <a target="_blank" rel="noopener" href="${t.spotifyId
-            ? `https://open.spotify.com/track/${encodeURIComponent(t.spotifyId)}`
-            : `https://open.spotify.com/search/${encodeURIComponent(`${t.title} ${t.artists[0]}`)}`}" aria-label="${esc(t.title)} by ${esc(t.artists.join(', '))}, open in Spotify">
+          <a target="_blank" rel="noopener" href="${spotifyLink(t)}" aria-label="${esc(t.title)} by ${esc(t.artists.join(', '))}, open in Spotify">
             ${t.image ? `<img src="${esc(t.image)}" alt="" loading="lazy">` : '<span class="ph"></span>'}
             <span class="tn">${i + 1}</span>
             <span class="meta"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artists.join(', '))}</span><span class="s">from ${esc(t.from.join(' & '))}</span>
@@ -1349,7 +1391,7 @@ function updateVisuals() {
       ambient.set(`q:${g.index}`, glow(acc, PALETTE[(g.index + 2) % PALETTE.length]));
     }
   } else if (r.state === 'final') {
-    const top = [...r.players].sort((a, b) => b.score - a.score)[0];
+    const top = byScore(r.players)[0];
     ambient.set('final', glow(top ? colorOf(top.id) : PALETTE[0], PALETTE[3]));
   }
 }
@@ -1375,7 +1417,7 @@ function onTransition(prev, st) {
   }
   if (g && g.phase !== 'reveal') document.documentElement.style.setProperty('--accent', PALETTE[g.index % PALETTE.length]);
   if (st.state === 'final' && prev?.state !== 'final') {
-    const top = [...st.players].sort((a, b) => b.score - a.score)[0];
+    const top = byScore(st.players)[0];
     confetti({ rain: true, count: 180 });
     if (top?.id === st.you) setTimeout(() => confetti({ y: innerHeight * 0.35, count: 140, power: 14 }), 300);
   }
@@ -1409,7 +1451,7 @@ function announceChanges(prev, st) {
     }
   }
   if (st.state === 'final' && prev?.state !== 'final') {
-    const top = [...st.players].sort((a, b) => b.score - a.score)[0];
+    const top = byScore(st.players)[0];
     announce(`Game over. ${top.id === st.you ? 'You win' : `${top.name} wins`} with ${top.score} points.`);
   }
   if (st.state === 'lobby' && prev?.state === 'lobby') {
@@ -1422,7 +1464,7 @@ function announceChanges(prev, st) {
 // ---------------------------------------------------------------- timer / countdown
 
 function tick() {
-  const g = S.room?.state === 'playing' ? S.room.game : null;
+  const g = liveGame();
   if (!g) return;
   const left = Math.max(0, g.deadline - now());
   const cd = document.querySelector('[data-countdown]');
@@ -1860,7 +1902,7 @@ function dzPrepare(g, key) {
 
 /** Sent DZ.lag before the start (resuming takes about that long), then checked. */
 async function startDeezer(key) {
-  const g = S.room?.state === 'playing' ? S.room.game : null;
+  const g = liveGame();
   if (!g || String(g.index) !== key || dzKey === key || dzFailedKey === key) return;
   dzKey = key;
   try {
@@ -1911,7 +1953,7 @@ function dzFallback(key, why) {
   if (dzKey === key) ext('stop');
   dzKey = null;
   dzFailedKey = key;
-  const cur = S.room?.state === 'playing' ? S.room.game : null;
+  const cur = liveGame();
   if (cur && String(cur.index) === key && cur.phase !== 'reveal') {
     if (cur.phase === 'countdown') prepareClip(cur, key);
     else if (cur.audio) playClip(cur, key);
@@ -1932,7 +1974,7 @@ function prepareClip(g, key) {
   else preload.addEventListener('loadedmetadata', seek, { once: true });
   clearTimeout(clipTimer);
   clipTimer = setTimeout(() => {
-    const cur = S.room?.state === 'playing' ? S.room.game : null;
+    const cur = liveGame();
     if (cur && String(cur.index) === key && cur.phase !== 'reveal') playClip(cur, key);
   }, Math.max(0, g.deadline - now()));
 }
@@ -1964,7 +2006,7 @@ function speedWant(g) {
 /** Play or pause the clip to match the speed round's timing, and come back at the next change. */
 function speedSync(key) {
   clearTimeout(speedTimer);
-  const g = S.room?.state === 'playing' ? S.room.game : null;
+  const g = liveGame();
   // The clip starts at the announced time, which can come a moment before the "question" update.
   if (!g?.speed || String(g.index) !== key || playingKey !== key || g.phase === 'reveal') return;
   const w = speedWant(g);
@@ -2023,7 +2065,7 @@ function checkClip(key) {
 // Keep each clip in step with everyone else's: if it drifted (slow loading, a busy computer),
 // jump to where it should be.
 setInterval(() => {
-  const g = S.room?.state === 'playing' ? S.room.game : null;
+  const g = liveGame();
   if (!g || g.speed || g.phase === 'reveal' || playingKey !== String(g.index)) return;
   if (audio.paused || audio.seeking || audio.readyState < 3 || now() < roundStart(g)) return;
   const want = clipTarget(g);
@@ -2121,7 +2163,7 @@ $soundPrompt.addEventListener('click', () => {
   ensureAudioGraph();
   activateSpotify();
   unlockAudio();
-  const g = S.room?.state === 'playing' ? S.room.game : null;
+  const g = liveGame();
   if (playingKey !== null && g?.speed && g.phase !== 'reveal') {
     hideSoundPrompt();
     speedSync(playingKey); // asks again if the browser still blocks it
@@ -2396,31 +2438,12 @@ const actions = {
   'dz-help'() { S.dzHelp = !S.dzHelp; render(); },
   'more-opts'() { S.moreOpts = !S.moreOpts; render(); },
   'end-night'() {
-    if (!S.confirmNight) {
-      S.confirmNight = true;
-      clearTimeout(S.confirmNightTimer);
-      S.confirmNightTimer = setTimeout(() => { S.confirmNight = false; render(); }, 5000);
-      render();
-      return;
-    }
-    S.confirmNight = false;
-    clearTimeout(S.confirmNightTimer);
-    socket.emit('night:end');
+    if (confirmTwice('confirmNight')) socket.emit('night:end');
   },
   'close-night'() { closeNightResult(); },
   // Host: end the game now, for everyone, back to the lobby (asked twice).
   'end-game'() {
-    if (!S.confirmEnd) {
-      S.confirmEnd = true;
-      clearTimeout(S.confirmEndTimer);
-      S.confirmEndTimer = setTimeout(() => { S.confirmEnd = false; render(); }, 5000);
-      render();
-      document.querySelector('[data-action="end-game"]')?.focus();
-      return;
-    }
-    S.confirmEnd = false;
-    clearTimeout(S.confirmEndTimer);
-    socket.emit('game:lobby');
+    if (confirmTwice('confirmEnd', () => document.querySelector('[data-action="end-game"]')?.focus())) socket.emit('game:lobby');
   },
   'toggle-jp'() {
     if (!S.room) return;
@@ -2606,10 +2629,10 @@ document.addEventListener('keydown', (e) => {
     if (e.target.id === 'name' && code && !code.value.trim()) return code.focus();
     (document.querySelector('[data-action="join"]') || document.querySelector('[data-action="create"]'))?.click();
   }
-  // 1-4 / A-D to answer
+  // 1-6 / A-F to answer
   const g = S.room?.game;
   if (g?.phase === 'question' && !g.myChoice && !/INPUT|TEXTAREA/.test(e.target.tagName)) {
-    const idx = '1234'.indexOf(e.key) >= 0 ? '1234'.indexOf(e.key) : 'abcd'.indexOf(e.key.toLowerCase());
+    const idx = e.key.length !== 1 ? -1 : '123456'.includes(e.key) ? '123456'.indexOf(e.key) : 'abcdef'.indexOf(e.key.toLowerCase());
     const c = g.choices[idx];
     if (c) document.querySelector(`[data-action="answer"][data-id="${c.id}"]`)?.click();
   }
@@ -2729,8 +2752,9 @@ socket.on('room:reaction', ({ from, emoji } = {}) => {
   const p = S.room.players.find((x) => x.id === from);
   const el = document.createElement('div');
   el.className = 'reaction-float';
-  el.style.left = `${8 + Math.random() * 84}%`;
-  el.style.setProperty('--drift', `${Math.round((Math.random() - 0.5) * 140)}px`);
+  // On the right side of the screen, away from the answers; drifting a little left, so the name stays on screen.
+  el.style.left = `${76 + Math.random() * 16}%`;
+  el.style.setProperty('--drift', `${Math.round(-50 + Math.random() * 60)}px`);
   el.style.setProperty('--c', p ? colorOf(p.id) : 'var(--lime)');
   el.innerHTML = `<span class="e">${esc(emoji)}</span>${p ? `<span class="n">${esc(p.name)}</span>` : ''}`;
   el.addEventListener('animationend', () => el.remove());

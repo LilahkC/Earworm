@@ -17,7 +17,10 @@ const MAX_FILE = 2 * 1024 ** 3; // the browser has to hold the whole file to dec
 
 export const isSongFile = (f) => EXT.test(f.name) || /^(audio|video)\//.test(f.type);
 
-/** Reads, cuts and uploads one file. Returns { clip, cover, title, artist, album } or throws (with a reason for the player). */
+/** The folder a file was in ("Music/Anime/song.mp3" → "Anime"), when it came from "Choose a folder"; else ''. */
+export const folderOf = (file) => clean(String(file.webkitRelativePath || '').split('/').slice(0, -1).pop());
+
+/** Reads, cuts and uploads one file. Returns { clip, cover, title, artist, album, folder } or throws (with a reason for the player). */
 export async function prepareSong(file, upload) {
   if (file.size > MAX_FILE) throw new Error('too big (over 2 GB)');
   const [tags, clip] = await Promise.all([readTags(file).catch(() => ({})), cutClip(file)]);
@@ -33,7 +36,7 @@ export async function prepareSong(file, upload) {
   if (!title) throw new Error('no title found');
   const coverBlob = await makeCover(file, tags.cover).catch(() => null);
   const [clipId, coverId] = await Promise.all([upload(clip, 'audio/wav'), coverBlob ? upload(coverBlob, 'image/jpeg').catch(() => null) : null]);
-  return { clip: clipId, cover: coverId, title, artist: artist || '', album: clean(tags.album) || '' };
+  return { clip: clipId, cover: coverId, title, artist: artist || '', album: clean(tags.album) || '', folder: folderOf(file) };
 }
 
 // ---------------------------------------------------------------- names
@@ -117,7 +120,7 @@ async function readMp4(file) {
     if (!data) continue;
     const payload = moov.subarray(data.start + 16, data.end);
     const kind = u32(moov, data.start + 8) & 0xffffff;
-    const key = { '©nam': 'title', '©ART': 'artist', aART: 'albumArtist', '©alb': 'album' }[item.type.replace('©', '©')];
+    const key = { '©nam': 'title', '©ART': 'artist', aART: 'albumArtist', '©alb': 'album' }[item.type];
     if (key) out[key] = utf8.decode(payload);
     else if (item.type === 'covr' && !out.cover) out.cover = new Blob([payload], { type: kind === 14 ? 'image/png' : 'image/jpeg' });
   }
