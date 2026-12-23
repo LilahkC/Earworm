@@ -5,6 +5,7 @@ import express from 'express';
 import { Server } from 'socket.io';
 import { createPkce, authorizeUrl, exchangeCode, SpotifyClient, hasStreaming, tokenHooks } from './lib/spotify.js';
 import { createRememberStore } from './lib/remember.js';
+import { createHistory } from './lib/history.js';
 import { Room } from './lib/room.js';
 import { chartTracks, deezerListPage } from './lib/deezer.js';
 import { uid, roomCode, cleanName } from './lib/util.js';
@@ -43,6 +44,7 @@ const SECURE = BASE_URL.startsWith('https://');
 const REMEMBER_PAGE = /\/callback\/?$/.test(RELAY) ? RELAY.replace(/callback\/?$/, 'remember/') : '';
 // Clips and covers cut from players' own files (lib/localsongs.js).
 const localStore = createLocalStore(process.env.EARWORM_LOCAL_DIR || path.join(DATA_DIR, '.data', 'local'));
+const history = createHistory(process.env.EARWORM_HISTORY_FILE || path.join(DATA_DIR, '.data', 'heard.json')); // songs heard in every game hosted here
 const remember = createRememberStore(process.env.EARWORM_REMEMBER_FILE || path.join(DATA_DIR, '.data', 'remembered.json'));
 const rememberedAuth = new WeakMap(); // a session's Spotify tokens -> its remembered login
 tokenHooks.onRefresh = (auth) => {
@@ -80,7 +82,7 @@ function getSession(sid) {
   let s = sessions.get(sid);
   if (!s) {
     // rememberId: this browser's record on this host (lib/remember.js); savedDeezer / savedLocal: its Deezer music and songs from files to put back
-    s = { sid, playerId: uid(9), name: '', spotify: null, profile: null, oauth: null, roomCode: null, sockets: 0, logoutTimer: null, rememberId: null, savedDeezer: null, savedLocal: null, savedExcluded: null };
+    s = { sid, playerId: uid(9), name: '', spotify: null, profile: null, oauth: null, roomCode: null, sockets: 0, logoutTimer: null, rememberId: null, savedDeezer: null, savedLocal: null, savedExcluded: null, savedKept: null };
     sessions.set(sid, s);
     sessionsByPlayer.set(s.playerId, s);
   }
@@ -118,7 +120,7 @@ const spotifyFor = (playerId) => {
 
 function createRoom() {
   const code = roomCode(new Set(rooms.keys()));
-  const room = new Room(code, { emit: (sid, ev, data) => io.to(sid).emit(ev, data), spotifyFor });
+  const room = new Room(code, { emit: (sid, ev, data) => io.to(sid).emit(ev, data), spotifyFor, history });
   rooms.set(code, room);
   return room;
 }
@@ -238,6 +240,7 @@ app.post('/api/remember', async (req, res) => {
   if (rec?.deezer) s.savedDeezer = rec.deezer;
   if (rec?.local) s.savedLocal = rec.local;
   if (rec?.excluded) s.savedExcluded = rec.excluded;
+  if (rec?.kept) s.savedKept = rec.kept;
   if (typeof rec?.translate === 'boolean') s.translate = rec.translate;
   let error = null;
   if (rec?.auth && !s.spotify && CLIENT_ID) {
@@ -361,7 +364,7 @@ app.get('/api/list-songs', async (req, res) => {
     } else return res.status(400).json({ error: 'Unknown list.' });
     res.json({
       ...page,
-      songs: page.songs.map((t) => ({ key: t.key, title: t.title, artist: t.artists.join(', '), image: t.image || null, out: room.isExcluded(s.playerId, t.key), ...(t.unplayable ? { unplayable: true } : {}) })),
+      songs: page.songs.map((t) => ({ key: t.key, title: t.title, artist: t.artists.join(', '), image: t.image || null, out: room.isExcluded(s.playerId, t.key), keep: room.isKept(s.playerId, t.key), ...(t.unplayable ? { unplayable: true } : {}) })),
     });
   } catch (e) {
     // 424, not 5xx: the tunnel replaces 5xx answers with its own error page.
@@ -449,6 +452,7 @@ io.on('connection', (socket) => {
     if (!s.spotify) remember.set(s.rememberId, 'name', s.name); // a guest's name, for next time
     r.restoreDeezer(s.playerId, s.savedDeezer); // their Deezer music, as they left it
     r.restoreExcluded(s.playerId, s.savedExcluded); // the songs they left out
+    r.restoreKept(s.playerId, s.savedKept); // the songs they let come back
     r.restoreLocal(s.playerId, (s.savedLocal || []).map((x) => cleanLocalSong(x, localStore)).filter(Boolean)); // and their songs from files
     ack?.({ ok: true, code: r.code });
   };
@@ -552,6 +556,12 @@ io.on('connection', (socket) => {
   socket.on('song:include-all', () => {
     room?.clearExcluded(s.playerId);
     keepExcluded();
+  });
+  // Songs the player lets come back even if they were just heard.
+  const keepKept = keeper('kept', 'savedKept', 'keptOf');
+  socket.on('song:keep', ({ key, on = true } = {}) => {
+    room?.setKept(s.playerId, String(key || ''), on !== false);
+    keepKept();
   });
   // Songs from the player's own files: the clips are uploaded first (/api/local/file).
   socket.on('local:add', ({ songs } = {}, ack) => {

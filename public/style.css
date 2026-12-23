@@ -684,11 +684,19 @@ body.panel-open { overflow: hidden; }
   .panel { top: auto; bottom: 0; left: 0; transform: none; width: 100vw; max-height: 88dvh; border-radius: 20px 20px 0 0; }
 }
 
+/* 🔁 a song that can come up again even if it was just heard */
+.song-line { display: flex; align-items: center; gap: 6px; }
+.song-line .song-row { flex: 1; min-width: 0; width: auto; }
+.keep-btn { flex: none; width: 38px; height: 38px; display: grid; place-items: center; border-radius: 10px; border: 1px solid var(--line); background: none; font-size: 1rem; line-height: 1; cursor: pointer; filter: grayscale(1); opacity: .45; }
+.keep-btn:hover { opacity: .8; }
+.keep-btn.on { filter: none; opacity: 1; border-color: var(--lime); background: rgba(212, 255, 58, .16); }
+.song-row.out + .keep-btn { visibility: hidden; } /* left out: it can't come up at all */
+
 /* A song Spotify can't play here: the game only uses it if it finds a clip or another version. */
 .song-row .unplayable { color: var(--coral); }
 
 /* ---------- reactions during the reveal ---------- */
-.reactions { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin: 10px 0 2px; }
+.reactions { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 6px; margin: 10px 0 2px; }
 .react-btn {
   width: 44px; height: 44px; border-radius: 999px; font-size: 1.35rem; line-height: 1; cursor: pointer;
   background: var(--surface); border: 1px solid var(--line); color: inherit;
@@ -798,3 +806,14 @@ body.has-actionbar #chat-dock { bottom: 104px; }
 /* Host: end the game early */
 .end-game.confirm { background: var(--coral); border-color: var(--coral); color: #fff; }
 @media (max-width: 560px) { .jp-pill .jp-label { display: none; } }
+
+/* The emojis: a column on the left of the card, so they push nothing down. Phones keep the row. */
+@media (min-width: 561px) {
+  .game-main { position: relative; }
+  .game .reactions { position: absolute; left: -56px; flex-flow: column nowrap; margin: 0; }
+}
+/* No free space beside the game: keep some for them, also before they show. */
+@media (min-width: 561px) and (max-width: 1235px) {
+  .game-main { padding-left: 56px; }
+  .game .reactions { left: 0; }
+}

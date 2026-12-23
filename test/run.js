@@ -14,6 +14,7 @@ import { blend, pickBalanced } from '../lib/blend.js';
 import { normalizeSpotifyTrack, trackKey, cleanTitle, extractTrackIds, shuffle } from '../lib/util.js';
 import { SpotifyClient, spotifyPause, tokenHooks } from '../lib/spotify.js';
 import { createRememberStore } from '../lib/remember.js';
+import { createHistory } from '../lib/history.js';
 import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly, normalizeDeezerTrack } from '../lib/deezer.js';
 import { Room, makeChoices, sharedArtists, withoutFeat, COUNTDOWN_MS, REVEAL_MS, bestOf, localTrack, publicTrack, REACTION_POOL, REACTIONS_SHOWN, CHAT_KEEP, CHAT_MAX, NIGHT_BEST_OF_SHOWN } from '../lib/room.js';
 import { LibraryIndex } from '../lib/libindex.js';
@@ -25,6 +26,7 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Test servers keep remembered logins in a throwaway file, never in the project's .data folder.
 const tmpFile = (name) => path.join(os.tmpdir(), `earworm-test-${process.pid}-${name}.json`);
 process.env.EARWORM_REMEMBER_FILE = tmpFile('remember');
+process.env.EARWORM_HISTORY_FILE = tmpFile('heard');
 // Clips uploaded from players' files: a throwaway folder too.
 process.env.EARWORM_LOCAL_DIR = path.join(os.tmpdir(), `earworm-test-${process.pid}-local`);
 let failures = 0;
@@ -2018,6 +2020,106 @@ await test('no repeats: songs already played in the room come last', async () =>
   assert.equal(picked.filter((t) => !avoid.has(t.key)).length, 4, 'played songs only fill in once fresh ones run out');
 });
 
+await test('songs heard are remembered on this computer: a new launch (new room) doesn’t bring them back', async () => {
+  const file = tmpFile('heard-1');
+  const songs = lib('x', 30).map((t, i) => ({ ...t, spotifyId: String(i).padStart(22, '0'), deezerId: 1, preview: 'https://clip' }));
+  const client = () => ({ liked: async () => songs, playlistTracks: async () => [], likedAmong: async () => new Set() });
+  const launch = async (n, played = 10) => {
+    const room = new Room(`HRD${n}`, { emit: () => {}, spotifyFor: client, history: createHistory(file), deezer: { ...DEEZER_NONE }, toEnglish: async (x) => x, romanizeTitle: async (t) => t });
+    room.join({ id: 'h', name: 'H', spotify: true }, 'h');
+    room.setSources('h', { liked: true, likedTotal: 30, playlists: [] });
+    room.setSettings('h', { rounds: 10 });
+    await room.start('h');
+    const keys = room.game.rounds.map((r) => r.track.key);
+    for (let i = 0; i < played; i++) { room.game.index = i; room.openQuestion(); }
+    room.destroy();
+    return keys;
+  };
+  const seen = [...await launch(1), ...await launch(2), ...await launch(3)];
+  assert.equal(new Set(seen).size, 30, '3 launches: every song once');
+  assert.equal(createHistory(file).heard().size, 30);
+  // A game ended after 2 songs: the 8 that never played aren't used up.
+  fs.rmSync(file);
+  const cut = await launch(4, 2);
+  assert.deepEqual([...createHistory(file).heard().keys()], cut.slice(0, 2));
+  fs.writeFileSync(file, 'not json');
+  assert.equal(createHistory(file).heard().size, 0, 'a damaged file: starts afresh');
+  fs.rmSync(file);
+});
+
+await test('🔁 songs come up as often as songs never heard; the others still wait', async () => {
+  const songs = lib('x', 40);
+  const avoid = new Map(songs.slice(0, 20).map((t) => [t.key, 1]));
+  const keep = new Set(songs.slice(0, 5).map((t) => t.key));
+  const n = { keep: 0, fresh: 0, heard: 0 };
+  for (let run = 0; run < 400; run++) {
+    const { picked } = await pickBalanced([{ playerId: 'a', tracks: songs }], { want: 5, isPlayable: yes, avoid, keep });
+    assert.equal(new Set(picked.map((t) => t.key)).size, 5, 'never twice in one game');
+    for (const t of picked) n[keep.has(t.key) ? 'keep' : avoid.has(t.key) ? 'heard' : 'fresh']++;
+  }
+  assert.equal(n.heard, 0);
+  assert.ok(Math.abs(n.keep / 5 - n.fresh / 20) < 25, `same chance each: ${n.keep / 5} vs ${n.fresh / 20}`);
+  // Also when two players have it (songs in common otherwise wait for the players' own songs).
+  const shared = songs[0];
+  let came = 0;
+  for (let run = 0; run < 200; run++) {
+    const { picked } = await pickBalanced([{ playerId: 'a', tracks: songs.slice(0, 12) }, { playerId: 'b', tracks: [shared, ...lib('y', 12)] }], { want: 6, isPlayable: yes, avoid, keep });
+    if (picked.some((t) => t.key === shared.key)) came++;
+  }
+  assert.ok(came > 20, `a shared 🔁 song comes up too (${came}/200)`);
+});
+
+await test('🔁 songs: kept per player, remembered, only their own browser is told', async () => {
+  const room = new Room('KEP1', { emit: () => {}, spotifyFor: () => null, deezer: { ...DEEZER_NONE } });
+  room.join({ id: 'g', name: 'G', spotify: false }, 'g');
+  room.join({ id: 'h', name: 'H', spotify: false }, 'h');
+  room.addLocal('g', [{ clip: '1'.repeat(32), cover: null, title: 'Tune', artist: 'Band', album: null }]);
+  const key = trackKey('Tune', 'Band');
+  room.setKept('g', key, true);
+  room.setKept('g', '', true); // nonsense: ignored
+  assert.deepEqual(room.keptOf('g'), [key]);
+  assert.equal(room.isKept('g', key), true);
+  assert.equal(room.isKept('h', key), false);
+  assert.ok(room.keptSongs().has(key));
+  assert.equal(room.view('g').players.find((p) => p.id === 'g').local.songs[0].keep, true);
+  assert.equal(room.view('h').players.find((p) => p.id === 'g').local.songs, undefined);
+  const other = new Room('KEP2', { emit: () => {}, spotifyFor: () => null, deezer: { ...DEEZER_NONE } });
+  other.join({ id: 'g', name: 'G', spotify: false }, 'g');
+  other.restoreKept('g', [key, 42, '']);
+  assert.deepEqual(other.keptOf('g'), [key]);
+  room.setKept('g', key, false);
+  assert.equal(room.keptOf('g'), null);
+  room.destroy();
+  other.destroy();
+});
+
+await test('every song has the same chance, in a short playlist or a long one', async () => {
+  const long = Array.from({ length: 2000 }, (_, i) => T(`Long ${i}`, `LA ${i}`));
+  const short = Array.from({ length: 30 }, (_, i) => T(`Short ${i}`, `SA ${i}`));
+  const client = () => ({ liked: async () => shuffle(long).slice(0, 200), playlistTracks: async () => short });
+  const room = new Room('ODDS', { emit: () => {}, spotifyFor: client, deezer: { ...DEEZER_NONE } });
+  room.join({ id: 'h', name: 'H', spotify: true }, 'h');
+  room.setSources('h', { liked: true, likedTotal: 2000, playlists: [{ id: 'p1', name: 'P', total: 30 }] });
+  let fromShort = 0;
+  for (let run = 0; run < 300; run++) {
+    const { tracks } = await room.readMusic(room.players.get('h'));
+    const { picked } = await pickBalanced([{ playerId: 'h', tracks }], { want: 10, isPlayable: yes });
+    fromShort += picked.filter((t) => t.title.startsWith('Short')).length;
+  }
+  // 30 of 2030 songs: 1.5% of 3000 picks, about 44 (it was about 390 before).
+  assert.ok(fromShort > 15 && fromShort < 85, `${fromShort} of 3000 from the short list`);
+  room.destroy();
+});
+
+await test('artists heard lately wait for the others', async () => {
+  const songs = Array.from({ length: 40 }, (_, i) => T(`S ${i}`, i < 20 ? 'Same Artist' : `Other ${i}`));
+  const avoid = new Map([[songs[0].key, 1]]);
+  for (let run = 0; run < 20; run++) {
+    const { picked } = await pickBalanced([{ playerId: 'a', tracks: songs }], { want: 10, isPlayable: yes, avoid });
+    assert.ok(picked.every((t) => t.artists[0] !== 'Same Artist'));
+  }
+});
+
 await test('600 pasted songs, 3 games in a row: never the same song twice', async () => {
   const ids = Array.from({ length: 600 }, (_, i) => `p${String(i).padStart(21, '0')}`);
   let looked = 0;
@@ -2273,6 +2375,7 @@ await test('a list’s songs: only from inside a room, checked, each marked if l
   await until(c, (s) => s.players[0].excludedCount === 4);
   c.sock.emit('song:exclude-many', { keys: ['a|b'], out: false });
   await until(c, (s) => s.players[0].excludedCount === 3);
+  c.sock.emit('song:keep', { key: 'a|b', on: true }); // 🔁: no error, and the game goes on
   c.sock.emit('song:include-all');
   await until(c, (s) => s.players[0].excludedCount === 0);
   c.sock.disconnect();

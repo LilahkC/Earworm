@@ -782,9 +782,11 @@ function localTab(me) {
         <ul>${LOCAL.skipped.map((x) => `<li><b>${esc(x.name)}</b>: ${esc(x.why)}</li>`).join('')}</ul></details>` : ''}
     ${songs.length ? `<div class="row" style="margin:12px 0 6px"><span class="spacer small">${plural(songs.length, 'song')} in the blend</span>
         <button class="btn btn-small btn-ghost" data-action="local-clear">Remove all</button></div>
+      <p class="small muted" style="margin:0 0 8px">${KEEP_HELP}</p>
       <ul class="local-list">${shown.map((t) => `<li>
           ${t.image ? `<img class="cover" src="${esc(t.image)}" alt="" loading="lazy">` : '<span class="cover" aria-hidden="true">♫</span>'}
           <span class="meta"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}</span></span>
+          ${keepButton(t.key, t.keep, t.title)}
           <button class="btn btn-small btn-ghost" data-action="local-remove" data-key="${esc(t.key)}" aria-label="Remove ${esc(t.title)}" title="Remove">✕</button>
         </li>`).join('')}</ul>
       ${songs.length > 8 ? `<button class="btn btn-small btn-ghost" data-action="local-all">${S.localAll ? 'Show fewer' : `Show all ${songs.length}`}</button>` : ''}` : ''}`;
@@ -798,7 +800,7 @@ let panelOpener = null;
 
 function openList(src, opener) {
   panelOpener = opener ? { action: opener.dataset.action, source: opener.dataset.source, id: opener.dataset.id } : null;
-  S.panel = { ...src, songs: [], next: 0, total: null, loading: false, error: null, filter: '', changed: new Map() };
+  S.panel = { ...src, songs: [], next: 0, total: null, loading: false, error: null, filter: '', changed: new Map(), kept: new Map() };
   renderPanel();
   loadListPage();
 }
@@ -837,12 +839,21 @@ async function loadListPage() {
   }
 }
 
+const KEEP_HELP = '🔁 = can come up again, even if you just heard it.';
+const songKept = (P, t) => (P.kept.has(t.key) ? P.kept.get(t.key) : t.keep);
+
+/** 🔁 on a song: it stays in the draw even right after it was heard. */
+function keepButton(key, on, title) {
+  return `<button type="button" class="keep-btn ${on ? 'on' : ''}" data-action="keep-song" data-key="${esc(key)}" aria-pressed="${!!on}" aria-label="${esc(title)}: can come up again even if you just heard it" title="Can come up again, even if you just heard it">🔁</button>`;
+}
+
 const songOut = (P, t) => (P.changed.has(t.key) ? P.changed.get(t.key) : t.out);
 
 function panelCount(P) {
   const out = P.songs.filter((t) => songOut(P, t)).length;
+  const kept = P.songs.filter((t) => songKept(P, t) && !songOut(P, t)).length;
   const shown = P.total == null ? '' : P.songs.length < P.total ? `${fmt(P.songs.length)} of ${fmt(P.total)} songs loaded` : plural(P.total, 'song');
-  return [shown, out ? `${plural(out, 'song')} left out` : ''].filter(Boolean).join(' · ');
+  return [shown, out ? `${plural(out, 'song')} left out` : '', kept ? `${fmt(kept)} can come back` : ''].filter(Boolean).join(' · ');
 }
 
 /** The songs on screen: the ones loaded, narrowed by the find box. */
@@ -856,11 +867,11 @@ function panelRows(P) {
   if (!list.length) return P.songs.length ? `<li class="muted small">No loaded song matches “${esc(P.filter)}”.</li>` : '';
   return list.map((t) => {
     const out = songOut(P, t);
-    return `<li><button type="button" role="checkbox" aria-checked="${!out}" class="song-row ${out ? 'out' : ''}" data-action="toggle-song" data-key="${esc(t.key)}">
+    return `<li class="song-line"><button type="button" role="checkbox" aria-checked="${!out}" class="song-row ${out ? 'out' : ''}" data-action="toggle-song" data-key="${esc(t.key)}">
       ${t.image ? `<img class="cover" src="${esc(t.image)}" alt="" loading="lazy">` : '<span class="cover" aria-hidden="true">♫</span>'}
       <span class="meta"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}${t.unplayable ? ' · <span class="unplayable">greyed out on Spotify</span>' : ''}</span></span>
       <span class="check" aria-hidden="true"></span>
-    </button></li>`;
+    </button>${keepButton(t.key, songKept(P, t), t.title)}</li>`;
   }).join('');
 }
 
@@ -890,7 +901,7 @@ function renderPanel() {
   const first = !$panel.firstElementChild;
   // Keep the keyboard where it was across the redraw (same button, same song, the find box).
   const had = $panel.contains(document.activeElement) ? document.activeElement : null;
-  const again = had && (had.id ? `#${CSS.escape(had.id)}` : had.dataset.key ? `[data-key="${CSS.escape(had.dataset.key)}"]` : had.dataset.action ? `[data-action="${had.dataset.action}"]` : null);
+  const again = had && (had.id ? `#${CSS.escape(had.id)}` : had.dataset.key ? `[data-action="${had.dataset.action}"][data-key="${CSS.escape(had.dataset.key)}"]` : had.dataset.action ? `[data-action="${had.dataset.action}"]` : null);
   const via = P.source === 'deezer' ? 'Deezer' : 'Spotify';
   $panel.innerHTML = `<div class="panel-backdrop" data-action="close-list"></div>
     <section class="panel glass" role="dialog" aria-modal="true" aria-labelledby="panel-title">
@@ -899,7 +910,7 @@ function renderPanel() {
         <div class="spacer" style="min-width:0"><h2 class="h3" id="panel-title">${esc(P.name)}</h2><p class="small muted" id="panel-count" aria-live="polite">${panelCount(P)}</p></div>
         <button class="btn btn-small btn-ghost" data-action="close-list" aria-label="Close">✕</button>
       </header>
-      <p class="small muted" style="margin:0">Untick the songs you don’t want in the game. Nothing changes on ${via}: they just won’t come up from your music.</p>
+      <p class="small muted" style="margin:0">Untick the songs you don’t want in the game. Nothing changes on ${via}: they just won’t come up from your music.<br>${KEEP_HELP}</p>
       ${P.songs.length > 12 ? `<input class="input" id="panel-filter" placeholder="Find a song (in the songs loaded)" aria-label="Find a song" value="${esc(P.filter)}" autocomplete="off">` : ''}
       <ul class="panel-list">${panelRows(P)}</ul>
       <footer class="row wrap">${panelFooter(P)}</footer>
@@ -1047,7 +1058,7 @@ function settingsCard(r, host) {
 
   const extras = [
     ['charts', 'Mix in the Top Charts', 'Top Charts mixed in'],
-    ['noRepeats', 'Avoid songs already played in this room', 'No repeats'],
+    ['noRepeats', 'Avoid songs already played, also on other days', 'No repeats'],
     ['commonArtists', 'Answers show only the artists they all share (no featured artists)', 'Shared artists only'],
   ];
   // Songs at least two players have: saved for last (each player's own songs go first), a few first, or nothing else.
@@ -2334,6 +2345,16 @@ const actions = {
     $panel.querySelector('#panel-count').textContent = panelCount(P);
     $panel.querySelector('.panel footer').innerHTML = panelFooter(P);
   },
+  'keep-song'(e, el) {
+    const key = el.dataset.key;
+    const on = el.getAttribute('aria-pressed') !== 'true';
+    socket.emit('song:keep', { key, on });
+    el.classList.toggle('on', on);
+    el.setAttribute('aria-pressed', String(on));
+    if (!S.panel) return; // songs from files: the lobby is redrawn with the server's answer
+    S.panel.kept.set(key, on);
+    $panel.querySelector('#panel-count').textContent = panelCount(S.panel);
+  },
   'tick-all'() { setShownOut(false); },
   'untick-all'() { setShownOut(true); },
   'toggle-lists'(e, el) {
@@ -2752,9 +2773,10 @@ socket.on('room:reaction', ({ from, emoji } = {}) => {
   const p = S.room.players.find((x) => x.id === from);
   const el = document.createElement('div');
   el.className = 'reaction-float';
-  // On the right side of the screen, away from the answers; drifting a little left, so the name stays on screen.
-  el.style.left = `${76 + Math.random() * 16}%`;
-  el.style.setProperty('--drift', `${Math.round(-50 + Math.random() * 60)}px`);
+  // Anywhere across the screen; drifting towards the middle near an edge, so the name stays on screen.
+  const x = Math.random();
+  el.style.left = `clamp(76px, ${(x * 100).toFixed(1)}%, calc(100% - 76px))`;
+  el.style.setProperty('--drift', `${Math.round((Math.random() - x) * 80)}px`);
   el.style.setProperty('--c', p ? colorOf(p.id) : 'var(--lime)');
   el.innerHTML = `<span class="e">${esc(emoji)}</span>${p ? `<span class="n">${esc(p.name)}</span>` : ''}`;
   el.addEventListener('animationend', () => el.remove());
