@@ -4,7 +4,9 @@ A multiplayer guess-the-song game. Everyone brings their music (Spotify, Deezer,
 
 - **Live rooms:** create a room, send the invite link, and everyone hears the same song at the same time.
 - **Your music:**
-  - **Spotify:** log in and pick playlists or Liked Songs. Premium on a computer plays the **full song**.
+  - **Search:** type a song, artist, album or playlist and click "+ Add". It searches Deezer; no login needed.
+  - **Links:** paste a Deezer link (profile, playlist, album, artist, song) or a Spotify one (public playlist, song) in the same box. A Spotify playlist is read with the login of anyone in the room, so one logged-in player is enough.
+  - **Spotify:** log in and pick playlists or Liked Songs. Premium plays the **full song**.
   - **Deezer:** paste your profile link to add your Loved tracks and playlists. No login needed.
   - **Copy-paste:** in the Spotify app on a computer, open a list, press Ctrl+A then Ctrl+C, and paste. No login needed.
   - **Files:** music videos (.mp4) and songs (.m4a, .mp3…) from your device. Only a 30-second clip of each is sent to the game.
@@ -15,6 +17,7 @@ A multiplayer guess-the-song game. Everyone brings their music (Spotify, Deezer,
 - **Speed round (option):** hear only 1, 3 or 5 seconds of each song, twice, then the whole clip at the answer.
 - **Only songs in common (option):** a game made only of songs at least two players have.
 - **Reactions:** send an emoji once you've answered, or at the answer; it floats up everyone's screen, also for players still guessing. Each song offers 8 picked at random from every emoji Windows can draw (1,647).
+- **Liked songs:** when a player saves a song to their Spotify Liked Songs or Deezer favourites, a banner tells everyone.
 - **Chat:** talk with the room before the game (in the lobby) and during it (the box at the bottom right, which you can hide).
 - **Japanese translated:** Japanese titles in romaji and artists' names in English. Each player chooses for themselves (lobby switch, or **あ → Romaji** in game); on by default and remembered.
 - **Tonight's scoreboard:** points add up over every game played in the room; the host ends the night to crown the champion, with a **Best of the night** (fastest answer, longest streak, hardest song… over every game).
@@ -46,6 +49,7 @@ The window then shows two links:
 
 - **You play here:** `http://127.0.0.1:3000` (it opens in your browser).
 - **Friends join here:** a public `https://….trycloudflare.com` link. In a room, **Copy invite link** gives the right one.
+- **Backup link:** when Cloudflare refuses a new link (it only gives so many in a row) or its link isn't working after 40 seconds, Earworm offers one from [Tunnelmole](https://tunnelmole.com), also free and without an account. It asks first, because that link contains your internet (IP) address: only give it to people you know. Answers take about half a second longer to travel. To use it straight away: `Earworm.exe --backup`.
 
 Keep the window open while you play. Close it, or press Ctrl+C, to stop.
 
@@ -62,22 +66,22 @@ To use your own Spotify app instead, empty `spotifyClientId` in `config.json`. Y
 3. Add your friends' Spotify emails under **User Management**. Spotify allows only 5 users in this mode.
 4. Paste the Client ID. The page saves it to `config.json`.
 
-Friends who aren't on the list can still play with Deezer or copy-paste.
+Friends who aren't on the list can still play with the search box, a public Spotify playlist link, Deezer or copy-paste. The game tells them so when their login is refused.
 
 ### One login address for every launch
 
 The friends link changes on every launch, but Spotify only sends people back to addresses registered in the dashboard. So every login goes through one fixed page, `docs/callback/index.html`, served by GitHub Pages at `https://lilahkc.github.io/Earworm/callback/` (`spotifyRelay` in `config.json`). The page sends each player back to the game they came from. Register that address once as a Redirect URI and never touch the dashboard again.
 
-How it works and what it allows: the game's address travels in the login's `state`. The relay page only forwards to Earworm-style addresses (`*.trycloudflare.com`, `*.onrender.com`, `127.0.0.1`), and the game finishes the login with a secret only it holds (PKCE). Because the relay page is public, someone could build their own tunnel and trick a player on your list into logging in through it. To turn the relay off, empty `spotifyRelay`; each address then has to be registered itself.
+How it works and what it allows: the game's address travels in the login's `state`. The relay page only forwards to Earworm-style addresses (`*.trycloudflare.com`, `*.tunnelmole.net`, `*.onrender.com`, `127.0.0.1`), and the game finishes the login with a secret only it holds (PKCE). Because the relay page is public, someone could build their own tunnel and trick a player on your list into logging in through it. To turn the relay off, empty `spotifyRelay`; each address then has to be registered itself.
 
 ### Log in once
 
-Players log in to Spotify once; after that, opening the host's link logs them in by itself, even though the link is new at every launch. Players without Spotify get the same for their name and their Deezer music (profile and ticked lists): next time they open the link, both are back.
+Players log in to Spotify once; after that, opening the host's link logs them in by itself, even though the link is new at every launch. Players without Spotify get the same for their name, their Deezer music (profile, ticked lists and single songs) and their Spotify playlist links: next time they open the link, both are back.
 
 - The relay's address never changes, so it keeps one random secret per browser. At login it gives the host a key derived from it (`HMAC(secret, host id)`), and the host keeps that player's Spotify login under a hash of the key, in its data folder (`.data/remembered.json`, or `%LOCALAPPDATA%\Earworm\.data` for the exe).
 - The game page takes a quick detour through `docs/remember/` once per browser tab, which returns the same key (making the browser's secret on a first visit), and the host restores what it kept under it. The detour only happens when the page is reachable.
 - The host id is the host's public key, and the host signs every game address it sends to the relay. The relay only hands a key to an address the host signed, so another game can't collect keys meant for this host.
-- "Log out" forgets the player's Spotify login on that host, and "Remove all Deezer lists" forgets their Deezer music. Logins unused for 90 days are forgotten. Whoever runs the host keeps its players' Spotify logins on their computer: only remember people who trust the host.
+- "Log out" forgets the player's Spotify login on that host, and "Remove all Deezer music" forgets their Deezer music. Logins unused for 90 days are forgotten. Whoever runs the host keeps its players' Spotify logins on their computer: only remember people who trust the host.
 
 ## Who hears what
 
@@ -85,7 +89,8 @@ Players log in to Spotify once; after that, opening the host's link logs them in
 | --- | --- |
 | Spotify Premium, computer browser | the full song |
 | Deezer account + the Earworm extension, computer browser | the full song, in their deezer.com tab |
-| Phone, no Premium, Deezer, copy-paste | a 30-second clip |
+| Spotify Premium, phone browser | the full song, once "Try full songs" worked on that phone; otherwise a 30-second clip |
+| No Premium, Deezer without the extension, copy-paste | a 30-second clip |
 
 If anyone in the room hears clips, everyone does: a clip is its own part of the song, so it's the only way the whole room hears the same thing at the same time.
 
@@ -122,6 +127,7 @@ npm start         # server only, http://127.0.0.1:3000
 | `public/` | The game page (vanilla JS), visual effects, Spotify web player |
 | `docs/` | GitHub Pages: the fixed Spotify login relay (`docs/callback/`) and the "log in once" page (`docs/remember/`) |
 | `extension/` | Browser extension: full songs for Deezer players, in their own deezer.com tab |
+| `lib/backuplink.js` | The backup public link (Tunnelmole), and what keeps visitors apart from the host |
 | `scripts/launch.js` | One-click host: dependencies, tunnel, server, browser (also the exe's entry point) |
 | `scripts/build-exe.js` | Builds `dist/Earworm.exe` (Node single executable with the game embedded) |
 | `lib/paths.js` | Where game files and settings live (project folder, or `%LOCALAPPDATA%\Earworm` for the exe) |

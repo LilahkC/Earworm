@@ -28,6 +28,7 @@
     // it. Next time, ../remember/ gives the host the same key and the player is logged in.
     function allowedOrigin(origin) {
       return /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(origin) || // Earworm launcher links
+        /^https:\/\/[a-z0-9-]+\.tunnelmole\.net$/.test(origin) || // Earworm's backup links
         /^https:\/\/[a-z0-9-]+\.onrender\.com$/.test(origin) || // Render deploys
         /^http:\/\/(127\.0\.0\.1|localhost):\d{2,5}$/.test(origin); // the host's own computer
     }

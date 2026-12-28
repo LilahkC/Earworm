@@ -57,9 +57,11 @@ code { font-size: .85em; background: var(--surface-2); padding: 1px 5px; border-
 
 .wall {
   position: fixed; inset: -10% -10% auto -10%; height: 120vh; z-index: 1; pointer-events: none;
-  display: grid; gap: 14px; align-content: start; transform: rotate(-8deg); opacity: 0; transition: opacity .8s ease;
+  display: grid; gap: 14px; align-content: start; transform: rotate(-8deg); opacity: 0; transition: opacity .8s ease, visibility 0s .8s;
+  visibility: hidden; /* once faded out: nothing to draw behind the lobby and the games */
 }
-body.at-home .wall { opacity: .22; }
+body.at-home .wall { opacity: .22; visibility: visible; transition-delay: 0s; }
+body:not(.at-home) .wall-row { animation-play-state: paused; }
 .wall::after { content: ""; position: fixed; inset: 0; background: linear-gradient(180deg, rgba(34,26,49,.2), var(--bg) 85%); }
 .wall-row { display: flex; gap: 14px; width: max-content; animation: marquee 90s linear infinite; }
 .wall-row.rev { animation-direction: reverse; animation-duration: 110s; }
@@ -255,11 +257,15 @@ kbd { font-family: var(--body); font-size: .8rem; font-weight: 700; padding: 1px
 
 .blend-bar { display: flex; gap: 3px; height: 14px; border-radius: 999px; overflow: hidden; margin: 14px 0 10px; }
 .blend-bar span {
-  height: 100%; border-radius: 999px; transition: flex-grow .4s ease;
-  background: repeating-linear-gradient(45deg, var(--c) 0 10px, color-mix(in srgb, var(--c) 70%, white) 10px 20px);
-  background-size: 28px 28px; animation: stripes 3s linear infinite;
+  position: relative; overflow: hidden; height: 100%; border-radius: 999px; transition: flex-grow .4s ease;
 }
-@keyframes stripes { to { background-position: 28px 0; } }
+/* The stripes slide as a layer of their own (one 28px pattern further, then again): nothing to repaint. */
+.blend-bar span::before {
+  content: ""; position: absolute; inset: 0 0 0 -28px;
+  background: repeating-linear-gradient(45deg, var(--c) 0 10px, color-mix(in srgb, var(--c) 70%, white) 10px 20px);
+  background-size: 28px 28px; animation: stripes 3s linear infinite; animation-delay: inherit;
+}
+@keyframes stripes { to { transform: translateX(28px); } }
 .blend-legend { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: .85rem; }
 .blend-legend span { display: inline-flex; align-items: center; gap: 6px; }
 .blend-legend i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
@@ -528,7 +534,7 @@ body.has-actionbar #toast { bottom: 110px; }
 .stage h2 { font-size: 1.9rem; }
 .stage-text p { margin: 4px 0 0; }
 .ring { --p: 1; position: relative; width: 78px; height: 78px; border-radius: 50%; display: grid; place-items: center; flex: none; margin-left: auto;
-  background: conic-gradient(var(--accent) calc(var(--p) * 360deg), rgba(255, 255, 255, .18) 0); transition: background .1s linear; }
+  background: conic-gradient(var(--accent) calc(var(--p) * 360deg), rgba(255, 255, 255, .18) 0); }
 .ring b { width: 62px; height: 62px; border-radius: 50%; background: var(--bg); display: grid; place-items: center;
   font-family: var(--display); font-weight: 800; font-size: 1.7rem; font-variant-numeric: tabular-nums; }
 .ring.low { background: conic-gradient(var(--coral) calc(var(--p) * 360deg), rgba(255, 255, 255, .18) 0); }
@@ -646,12 +652,27 @@ body.has-actionbar #toast { bottom: 110px; }
 .mini-cover.liked { background: linear-gradient(135deg, #5b3cff, #b6e3ff); }
 .mini-cover.dz-loved { background: linear-gradient(135deg, #a238ff, #ff5d73); }
 .mini-cover.more { font-weight: 800; font-size: .7rem; background: rgba(255, 255, 255, .12); }
+/* The name of the list under the mouse (outside #app: see app.js) */
+#tip { position: fixed; z-index: 45; pointer-events: none; width: max-content; max-width: min(320px, calc(100vw - 16px)); padding: 6px 10px; border-radius: 10px; border: 1px solid var(--line); background: rgb(28, 20, 42); color: #fff; font-size: .8rem; font-weight: 600; line-height: 1.35; white-space: pre-line; overflow-wrap: anywhere; box-shadow: 0 8px 22px rgba(0, 0, 0, .4); }
+#tip[hidden] { display: none; }
 .list-names { list-style: none; margin: 6px 0 0; padding: 0; font-size: .8rem; display: grid; gap: 2px; }
 .list-names li { overflow-wrap: anywhere; }
 .list-names .t { font-weight: 700; }
 
 /* ---------- A list's songs: leave some out ---------- */
 .source-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.hear { display: flex; align-items: center; gap: 8px; margin: 10px 0 0; font-size: .88rem; color: var(--muted); }
+.hear.good { color: var(--spotify); }
+.hear .btn { flex: none; }
+.hear-ways { display: grid; gap: 12px; margin-top: 8px; }
+.find { position: relative; margin: 12px 0; }
+.find .input { padding-right: 44px; }
+.find-clear { position: absolute; right: 6px; top: 50%; translate: 0 -50%; width: 34px; height: 34px; border: 0; border-radius: 10px; background: none; color: var(--muted); cursor: pointer; font-size: 1rem; }
+.find-clear:hover { color: var(--text); background: rgba(255, 255, 255, .08); }
+.find + p, .find + .source-list { margin: 0 0 14px; }
+.find-add { flex: none; min-width: 88px; }
+.login-problem { margin: 10px 0 0; }
+.login-problem p { margin: 6px 0; }
 .source-row .source { flex: 1; min-width: 0; }
 .songs-btn { flex: none; }
 .link-btn { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
@@ -709,7 +730,7 @@ body.panel-open { overflow: hidden; }
 #react-root { position: fixed; inset: 0; pointer-events: none; z-index: 60; overflow: hidden; }
 .reaction-float {
   position: absolute; bottom: -12px; display: flex; flex-direction: column; align-items: center;
-  animation: react-rise 2.6s var(--ease) forwards;
+  animation: react-rise 5s cubic-bezier(.25, .5, .5, 1) forwards; /* a slow, even climb: --ease would shoot them up at the start */
 }
 .reaction-float .e { font-size: 2.4rem; line-height: 1; filter: drop-shadow(0 4px 10px rgba(0, 0, 0, .35)); }
 .reaction-float .n {
@@ -719,13 +740,45 @@ body.panel-open { overflow: hidden; }
 @keyframes react-rise {
   0% { transform: translate(-50%, 0) scale(.6); opacity: 0; }
   12% { transform: translate(-50%, -12vh) scale(1.1); opacity: 1; }
+  70% { opacity: 1; }
   100% { transform: translate(calc(-50% + var(--drift)), -72vh) scale(1); opacity: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .reaction-float { bottom: 18vh; animation: react-fade 1.8s ease forwards; }
+  .reaction-float { bottom: 18vh; animation: react-fade 3s ease forwards; }
   .react-btn.pop { animation: none; }
 }
 @keyframes react-fade { 0% { opacity: 0; transform: translateX(-50%); } 15%, 80% { opacity: 1; transform: translateX(-50%); } 100% { opacity: 0; transform: translateX(-50%); } }
+
+/* ---------- "Mia added … to their liked songs", at the top of everyone's screen ---------- */
+#liked-root { position: fixed; left: 50%; top: 16px; transform: translateX(-50%); z-index: 61; width: max-content; max-width: calc(100vw - 24px); pointer-events: none; }
+.liked-banner {
+  position: relative; display: flex; align-items: center; gap: 12px; padding: 8px 18px 8px 10px; border-radius: 28px;
+  background: var(--surface-2); border: 1px solid var(--coral); box-shadow: 0 10px 30px rgba(0, 0, 0, .4);
+  animation: liked-drop var(--ms) ease both;
+}
+.liked-who { width: 34px; height: 34px; box-shadow: none; }
+.liked-text { min-width: 0; line-height: 1.3; overflow-wrap: anywhere; }
+.liked-heart { flex: none; color: var(--coral); font-size: 1.2rem; line-height: 1; animation: liked-beat .6s ease 3; }
+.liked-bit { position: absolute; top: 70%; color: var(--coral); font-style: normal; line-height: 1; opacity: 0; animation: liked-bit 1.6s ease-out .3s; }
+@keyframes liked-drop {
+  0% { transform: translateY(-110px); }
+  10% { transform: translateY(6px); }
+  14%, 90% { transform: none; opacity: 1; }
+  100% { transform: translateY(-110px); opacity: 0; }
+}
+@keyframes liked-beat { 50% { transform: scale(1.35); } }
+@keyframes liked-bit {
+  0% { transform: translate(-50%, -50%) scale(.3); opacity: 1; }
+  55% { opacity: 1; }
+  100% { transform: translate(calc(-50% + var(--x)), calc(-50% + var(--y))) scale(1); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .liked-banner { animation: liked-fade var(--ms) ease both; }
+  .liked-heart { animation: none; }
+  .liked-bit { display: none; }
+}
+@keyframes liked-fade { 0%, 100% { opacity: 0; } 8%, 92% { opacity: 1; } }
+
 .setting small.muted { display: block; font-weight: 400; font-size: .75rem; }
 
 /* ---------- tonight's scoreboard ---------- */

@@ -6,8 +6,9 @@ import { Server } from 'socket.io';
 import { createPkce, authorizeUrl, exchangeCode, SpotifyClient, hasStreaming, tokenHooks } from './lib/spotify.js';
 import { createRememberStore } from './lib/remember.js';
 import { createHistory } from './lib/history.js';
+import { compressedStatic } from './lib/static.js';
 import { Room } from './lib/room.js';
-import { chartTracks, deezerListPage } from './lib/deezer.js';
+import { chartTracks, deezerListPage, deezerSearch } from './lib/deezer.js';
 import { uid, roomCode, cleanName } from './lib/util.js';
 
 import { APP_DIR, DATA_DIR, prepareAppFiles } from './lib/paths.js';
@@ -111,16 +112,26 @@ const validSid = (sid) => typeof sid === 'string' && /^[\w-]{24,64}$/.test(sid);
 
 const rooms = new Map();
 // The browser script is shipped in public/vendor (so it also works inside Earworm.exe).
-const io = new Server({ serveClient: false });
+// Updates are compressed: each one is nearly the same as the one before, so it shrinks to little
+// more than what changed.
+const io = new Server({ serveClient: false, perMessageDeflate: { threshold: 1024 } });
 
 const spotifyFor = (playerId) => {
   const s = sessionsByPlayer.get(playerId);
   return s?.spotify && CLIENT_ID ? new SpotifyClient(s.spotify, CLIENT_ID) : null;
 };
 
+/** The lists a player has played with, kept for next time (a new one mixes their older ones again). */
+const keepLists = (playerId, lists) => {
+  const s = sessionsByPlayer.get(playerId);
+  if (!s) return;
+  s.savedUsedLists = lists;
+  remember.set(s.rememberId, 'usedLists', lists);
+};
+
 function createRoom() {
   const code = roomCode(new Set(rooms.keys()));
-  const room = new Room(code, { emit: (sid, ev, data) => io.to(sid).emit(ev, data), spotifyFor, history });
+  const room = new Room(code, { emit: (sid, ev, data) => io.to(sid).emit(ev, data), spotifyFor, history, keepLists });
   rooms.set(code, room);
   return room;
 }
@@ -193,7 +204,8 @@ app.get('/callback', async (req, res) => {
   const oauth = s.oauth;
   s.oauth = null;
   const back = oauth?.returnTo || '/';
-  const fail = (msg) => res.redirect(`${back}?spotify_error=${encodeURIComponent(msg)}`);
+  // why: a reason the page explains itself, and keeps on screen (instead of a passing message)
+  const fail = (msg, why = null) => res.redirect(`${back}?spotify_error=${encodeURIComponent(msg)}${why ? `&spotify_why=${why}` : ''}`);
   if (req.query.error) return fail(req.query.error === 'access_denied' ? 'You cancelled the Spotify login.' : String(req.query.error));
   if (!oauth || req.query.state !== oauth.state) return fail('Login expired, please try again.');
   try {
@@ -213,7 +225,7 @@ app.get('/callback', async (req, res) => {
     s.spotify = null;
     s.profile = null;
     if (/403/.test(e.message)) {
-      return fail('Your Spotify account isn’t on this game’s list, so it can’t log in here. Join without Spotify instead and paste your songs in the room.');
+      return fail('Your Spotify account isn’t on this game’s list, so it can’t log in here. Join without Spotify instead and paste your songs in the room.', 'not-listed');
     }
     fail(`Spotify login failed: ${e.message}.`);
   }
@@ -238,7 +250,9 @@ app.post('/api/remember', async (req, res) => {
   const rec = remember.find(key);
   if (rec?.name && !s.name) s.name = cleanName(rec.name);
   if (rec?.deezer) s.savedDeezer = rec.deezer;
+  if (rec?.spotLists) s.savedSpotLists = rec.spotLists;
   if (rec?.local) s.savedLocal = rec.local;
+  if (rec?.usedLists) s.savedUsedLists = rec.usedLists;
   if (rec?.excluded) s.savedExcluded = rec.excluded;
   if (rec?.kept) s.savedKept = rec.kept;
   if (typeof rec?.translate === 'boolean') s.translate = rec.translate;
@@ -341,9 +355,20 @@ app.get('/api/covers', async (req, res) => {
   res.set('Cache-Control', 'public, max-age=600').json([...new Set(tracks.map((t) => t.image).filter(Boolean))].slice(0, 42));
 });
 
+// The lobby's search box: songs, artists, albums and playlists by name, from Deezer (no login).
+app.get('/api/music-search', async (req, res) => {
+  const s = req.session;
+  if (!s.roomCode || !rooms.get(s.roomCode)?.players.has(s.playerId)) return res.status(403).json({ error: 'Join a room first.' });
+  try {
+    res.json({ results: await deezerSearch(req.query.q) });
+  } catch (e) {
+    res.status(424).json({ error: e.message }); // 424, not 5xx: see below
+  }
+});
+
 // The songs of one of the player's lists, a page at a time, each marked if they left it out.
-//   source=spotify&id=<playlist id | liked>  (their Spotify login)
-//   source=deezer&kind=playlist|album&id=<id>
+//   source=spotify&id=<playlist id | liked>  (their Spotify login; a playlist added by link: anyone's in the room)
+//   source=deezer&kind=playlist|album|artist&id=<id>
 //   source=pasted  (their pasted songs, looked up as needed)
 app.get('/api/list-songs', async (req, res) => {
   const s = req.session;
@@ -352,12 +377,14 @@ app.get('/api/list-songs', async (req, res) => {
   const { source, id = '', kind = '', offset = 0 } = req.query;
   try {
     let page;
-    if (source === 'spotify') {
+    const linked = source === 'spotify' && room.spotListPage(s.playerId, id, offset);
+    if (linked) page = await linked;
+    else if (source === 'spotify') {
       if (!s.spotify) return res.status(401).json({ error: 'Log in with Spotify first.' });
       if (id !== 'liked' && !/^[\w-]{1,64}$/.test(id)) return res.status(400).json({ error: 'Unknown playlist.' });
       page = await new SpotifyClient(s.spotify, CLIENT_ID).listPage(id, offset);
     } else if (source === 'deezer') {
-      if (!['playlist', 'album'].includes(kind) || !/^\d{1,20}$/.test(id)) return res.status(400).json({ error: 'Unknown Deezer list.' });
+      if (!['playlist', 'album', 'artist'].includes(kind) || !/^\d{1,20}$/.test(id)) return res.status(400).json({ error: 'Unknown Deezer list.' });
       page = await deezerListPage(kind, id, offset);
     } else if (source === 'pasted') {
       page = await room.pastedPage(s.playerId, offset);
@@ -391,6 +418,7 @@ app.get('/media/:file', (req, res) => {
 });
 
 app.get('/r/:code', (req, res) => res.sendFile(path.join(PUBLIC_DIR, 'index.html')));
+app.use(compressedStatic(PUBLIC_DIR));
 app.use(express.static(PUBLIC_DIR));
 // A refused upload (too big, cut off) answers in JSON, like the rest of the upload route.
 app.use((err, req, res, next) => {
@@ -410,7 +438,24 @@ io.use((socket, next) => {
   next();
 });
 
+/**
+ * A message the game can't handle (empty, or not in the expected form) is dropped, with a line in
+ * the server window. Without this, one such message from anyone's browser stops the whole server,
+ * and every game on it.
+ */
+function guardMessages(socket) {
+  const listen = socket.on.bind(socket);
+  socket.on = (event, handler) => listen(event, async (...args) => {
+    try {
+      await handler(...args);
+    } catch (e) {
+      console.error(`[socket] “${event}” dropped: ${e.message}`);
+    }
+  });
+}
+
 io.on('connection', (socket) => {
+  guardMessages(socket); // before any socket.on below
   const s = socket.data.session;
   let room = null;
   s.sockets++;
@@ -451,6 +496,8 @@ io.on('connection', (socket) => {
     socket.emit('chat:history', r.chatLog); // the conversation so far
     if (!s.spotify) remember.set(s.rememberId, 'name', s.name); // a guest's name, for next time
     r.restoreDeezer(s.playerId, s.savedDeezer); // their Deezer music, as they left it
+    r.restoreSpotLists(s.playerId, s.savedSpotLists); // the Spotify playlists they added by link
+    r.restoreLists(s.playerId, s.savedUsedLists); // the lists they already played with
     r.restoreExcluded(s.playerId, s.savedExcluded); // the songs they left out
     r.restoreKept(s.playerId, s.savedKept); // the songs they let come back
     r.restoreLocal(s.playerId, (s.savedLocal || []).map((x) => cleanLocalSong(x, localStore)).filter(Boolean)); // and their songs from files
@@ -465,6 +512,8 @@ io.on('connection', (socket) => {
   };
   // Keep this player's Deezer music for next time (after each change).
   const keepDeezer = keeper('deezer', 'savedDeezer', 'deezerOf');
+
+  const keepSpotLists = keeper('spotLists', 'savedSpotLists', 'spotListsOf');
 
   const keepLocal = keeper('local', 'savedLocal', 'localOf');
 
@@ -523,7 +572,10 @@ io.on('connection', (socket) => {
     if (!inRoom(ack)) return;
     try {
       const result = await room.addDeezer(s.playerId, String(text || '').slice(0, 2000));
-      if (result.ok) keepDeezer();
+      if (result.ok) {
+        keepDeezer();
+        keepExcluded(); // a song added on purpose is no longer left out
+      }
       ack(result);
     } catch {
       ack({ ok: false, error: 'Deezer didn’t answer. Try again in a moment.' });
@@ -535,13 +587,24 @@ io.on('connection', (socket) => {
     if (result.ok) keepDeezer();
     ack(result);
   });
-  socket.on('deezer:toggle', ({ id } = {}) => {
-    room?.toggleDeezer(s.playerId, String(id || ''));
+  socket.on('deezer:toggle', ({ id, kind } = {}) => {
+    room?.toggleDeezer(s.playerId, String(id || ''), typeof kind === 'string' ? kind : null);
     keepDeezer();
   });
   socket.on('deezer:clear', () => {
     room?.clearDeezer(s.playerId);
     keepDeezer(); // "Remove" also forgets it
+  });
+  // Spotify playlists added by link.
+  socket.on('spotlist:add', async ({ text } = {}, ack) => {
+    if (!inRoom(ack)) return;
+    const result = await room.addSpotifyList(s.playerId, String(text || '').slice(0, 2000)).catch(() => ({ ok: false, error: 'Spotify didn’t answer. Try again in a moment.' }));
+    if (result.ok) keepSpotLists();
+    ack(result);
+  });
+  socket.on('spotlist:remove', ({ id } = {}) => {
+    room?.removeSpotifyList(s.playerId, String(id || ''));
+    keepSpotLists();
   });
   // Songs the player leaves out of their lists (and puts back).
   const keepExcluded = keeper('excluded', 'savedExcluded', 'excludedOf');
@@ -606,6 +669,8 @@ io.on('connection', (socket) => {
   socket.on('track:deezer', async ({ index } = {}, ack) => {
     if (inRoom(ack)) ack(await room.deezerIdOf(Number(index)));
   });
+  // …and once it's saved there: tells everyone, like a save on Spotify does.
+  socket.on('track:liked', ({ index } = {}) => room?.likedOnDeezer(s.playerId, Number(index)));
   socket.on('game:lobby', () => room?.backToLobby(s.playerId));
   socket.on('night:end', () => room?.endNight(s.playerId));
   socket.on('disconnect', () => {

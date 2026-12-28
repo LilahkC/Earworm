@@ -255,9 +255,15 @@ export class Turntable {
     ctx.globalAlpha = 1;
   }
 
-  drawRecord(ctx, R) {
-    ctx.save();
-    ctx.rotate(this.angle);
+  /** The black disc and its grooves, drawn once per size: round, so they look the same at any angle. */
+  discOf(R) {
+    if (this.disc?.R === R) return this.disc.canvas;
+    const canvas = document.createElement('canvas');
+    // Same parity as the turntable: the centre falls on the same part of a pixel, so it stays sharp.
+    canvas.width = Math.ceil(R + 1) * 2 + (this.canvas.width % 2);
+    canvas.height = Math.ceil(R + 1) * 2 + (this.canvas.height % 2);
+    const ctx = canvas.getContext('2d');
+    ctx.translate(canvas.width / 2, canvas.height / 2);
     ctx.beginPath();
     ctx.arc(0, 0, R, 0, Math.PI * 2);
     ctx.fillStyle = '#0c0912';
@@ -269,6 +275,15 @@ export class Turntable {
       ctx.arc(0, 0, r, 0, Math.PI * 2);
       ctx.stroke();
     }
+    this.disc = { R, canvas };
+    return canvas;
+  }
+
+  drawRecord(ctx, R) {
+    const disc = this.discOf(R);
+    ctx.drawImage(disc, -disc.width / 2, -disc.height / 2);
+    ctx.save();
+    ctx.rotate(this.angle);
     for (const a of [0.4, 0.4 + Math.PI]) {
       ctx.beginPath();
       ctx.moveTo(0, 0);
