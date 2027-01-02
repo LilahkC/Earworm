@@ -13,6 +13,7 @@
 // Earworm.exe is this same script, bundled with the server and the game's pages.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { APP_DIR, DATA_DIR, IS_EXE } from '../lib/paths.js';
 // lib/backuplink.js is loaded when needed: on the first run, its dependency isn't installed yet here.
@@ -206,11 +207,25 @@ async function publicLink() {
 
 // ---------------------------------------------------------------- 4. server + browser
 
+const portIsFree = () => new Promise((resolve) => {
+  const probe = net.createServer();
+  probe.once('error', () => resolve(false));
+  probe.listen(PORT, () => probe.close(() => resolve(true)));
+});
+
 /** The game server runs in this same process (so Earworm.exe is a single program). */
 async function startServer(baseUrl) {
   process.env.PORT = PORT;
   process.env.BASE_URL = baseUrl;
   process.env.EARWORM_LAUNCHER = '1'; // the server leaves the startup message to the banner below
+  if (await portIsFree()) { // another Earworm running now would write its own saves over them
+    try {
+      const { bringSaves } = await import('../lib/saves.js');
+      if (bringSaves()) say('Your saved players and songs are now shared with Earworm.exe.');
+    } catch (e) {
+      say(`Couldn’t share the saves with Earworm.exe (${e.message}). Trying again next time.`);
+    }
+  }
   const { ready } = await import('../server.js');
   await ready; // throws if the port is taken (e.g. Earworm already running)
 }

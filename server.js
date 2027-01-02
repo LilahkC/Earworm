@@ -9,9 +9,9 @@ import { createHistory } from './lib/history.js';
 import { compressedStatic } from './lib/static.js';
 import { Room } from './lib/room.js';
 import { chartTracks, deezerListPage, deezerSearch } from './lib/deezer.js';
-import { uid, roomCode, cleanName } from './lib/util.js';
+import { uid, roomCode, cleanName, trackKey } from './lib/util.js';
 
-import { APP_DIR, DATA_DIR, prepareAppFiles } from './lib/paths.js';
+import { APP_DIR, DATA_DIR, SAVE_DIR, prepareAppFiles } from './lib/paths.js';
 import { createLocalStore, cleanLocalSong, kindOf, CLIP_MAX_BYTES } from './lib/localsongs.js';
 
 prepareAppFiles(); // as Earworm.exe: unpack the game files (once)
@@ -44,9 +44,14 @@ const SECURE = BASE_URL.startsWith('https://');
 // Remembered logins (see lib/remember.js): the relay's "remember" page sits next to its login page.
 const REMEMBER_PAGE = /\/callback\/?$/.test(RELAY) ? RELAY.replace(/callback\/?$/, 'remember/') : '';
 // Clips and covers cut from players' own files (lib/localsongs.js).
-const localStore = createLocalStore(process.env.EARWORM_LOCAL_DIR || path.join(DATA_DIR, '.data', 'local'));
-const history = createHistory(process.env.EARWORM_HISTORY_FILE || path.join(DATA_DIR, '.data', 'heard.json')); // songs heard in every game hosted here
-const remember = createRememberStore(process.env.EARWORM_REMEMBER_FILE || path.join(DATA_DIR, '.data', 'remembered.json'));
+const localStore = createLocalStore(process.env.EARWORM_LOCAL_DIR || path.join(SAVE_DIR, 'local'));
+const history = createHistory(process.env.EARWORM_HISTORY_FILE || path.join(SAVE_DIR, 'heard.json')); // songs heard in every game hosted here
+const remember = createRememberStore(process.env.EARWORM_REMEMBER_FILE || path.join(SAVE_DIR, 'remembered.json'));
+// Clips nobody needs any more. Only when the players' file could be read: without it, every clip looks unused.
+if (remember.readable) {
+  const n = localStore.cleanUp(remember.mediaInUse());
+  if (n) console.error(`[uploads] ${n} old files deleted (no player had them for 90 days)`);
+}
 const rememberedAuth = new WeakMap(); // a session's Spotify tokens -> its remembered login
 tokenHooks.onRefresh = (auth) => {
   const id = rememberedAuth.get(auth);
@@ -598,7 +603,7 @@ io.on('connection', (socket) => {
   // Spotify playlists added by link.
   socket.on('spotlist:add', async ({ text } = {}, ack) => {
     if (!inRoom(ack)) return;
-    const result = await room.addSpotifyList(s.playerId, String(text || '').slice(0, 2000)).catch(() => ({ ok: false, error: 'Spotify didn’t answer. Try again in a moment.' }));
+    const result = await room.addSpotifyLists(s.playerId, String(text || '').slice(0, 10_000)).catch(() => ({ ok: false, added: [], failed: ['Spotify didn’t answer. Try again in a moment.'] }));
     if (result.ok) keepSpotLists();
     ack(result);
   });
@@ -638,6 +643,27 @@ io.on('connection', (socket) => {
   socket.on('local:remove', ({ key } = {}) => {
     room?.removeLocal(s.playerId, String(key || ''));
     keepLocal();
+  });
+  // Songs saved here under this player's name, for when their browser isn't recognised.
+  const savedUploads = () => {
+    const have = new Set((room.localOf(s.playerId) || []).map((x) => trackKey(x.title, x.artist)));
+    const saved = remember.uploadsOf(s.name, s.rememberId);
+    const songs = saved.songs.map((x) => cleanLocalSong(x, localStore)).filter((x) => {
+      const key = x && trackKey(x.title, x.artist);
+      return key && !have.has(key) && have.add(key);
+    });
+    return { songs, lastUsed: saved.lastUsed };
+  };
+  socket.on('local:saved', (_data, ack) => {
+    if (!inRoom(ack)) return;
+    const { songs, lastUsed } = savedUploads();
+    ack({ ok: true, count: songs.length, lastUsed });
+  });
+  socket.on('local:bring', (_data, ack) => {
+    if (!inRoom(ack)) return;
+    const result = room.addLocal(s.playerId, savedUploads().songs, { isNew: false });
+    if (result.ok) keepLocal();
+    ack(result);
   });
   socket.on('local:clear', () => {
     room?.clearLocal(s.playerId);

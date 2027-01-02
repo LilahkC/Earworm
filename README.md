@@ -16,6 +16,8 @@ A multiplayer guess-the-song game. Everyone brings their music (Spotify, Deezer,
 - **Tricky choices:** the wrong answers come from the same album or artist. The host picks 2, 4 or 6 answers per song; everyone sees the host's settings, but only the host can change them. Option **Shared artists only**: the answers show only the artists they all have, so a featured artist on one gives nothing away.
 - **Speed round (option):** hear only 1, 3 or 5 seconds of each song, twice, then the whole clip at the answer.
 - **Only songs in common (option):** a game made only of songs at least two players have.
+- **Whose music (option):** play only one player's songs; everyone still guesses.
+- **If someone runs out of songs (option):** with too few songs for their share, the others play more, the game stops there, or their songs come back in a new random order.
 - **Reactions:** send an emoji once you've answered, or at the answer; it floats up everyone's screen, also for players still guessing. Each song offers 8 picked at random from every emoji Windows can draw (1,647).
 - **Liked songs:** when a player saves a song to their Spotify Liked Songs or Deezer favourites, a banner tells everyone.
 - **Chat:** talk with the room before the game (in the lobby) and during it (the box at the bottom right, which you can hide).
@@ -66,7 +68,7 @@ To use your own Spotify app instead, empty `spotifyClientId` in `config.json`. Y
 3. Add your friends' Spotify emails under **User Management**. Spotify allows only 5 users in this mode.
 4. Paste the Client ID. The page saves it to `config.json`.
 
-Friends who aren't on the list can still play with the search box, a public Spotify playlist link, Deezer or copy-paste. The game tells them so when their login is refused.
+Friends who aren't on the list can still play with the search box, links to their public Spotify playlists (several can be pasted at once; they're read with the login of anyone in the room who has one), Deezer or copy-paste. The game tells them so when their login is refused.
 
 ### One login address for every launch
 
@@ -78,9 +80,10 @@ How it works and what it allows: the game's address travels in the login's `stat
 
 Players log in to Spotify once; after that, opening the host's link logs them in by itself, even though the link is new at every launch. Players without Spotify get the same for their name, their Deezer music (profile, ticked lists and single songs) and their Spotify playlist links: next time they open the link, both are back.
 
-- The relay's address never changes, so it keeps one random secret per browser. At login it gives the host a key derived from it (`HMAC(secret, host id)`), and the host keeps that player's Spotify login under a hash of the key, in its data folder (`.data/remembered.json`, or `%LOCALAPPDATA%\Earworm\.data` for the exe).
+- The relay's address never changes, so it keeps one random secret per browser. At login it gives the host a key derived from it (`HMAC(secret, host id)`), and the host keeps that player's Spotify login under a hash of the key, in its save folder (`%LOCALAPPDATA%\Earworm\.data\remembered.json`, or `~/.local/share/Earworm/.data` on macOS and Linux). The exe and the source version share it.
 - The game page takes a quick detour through `docs/remember/` once per browser tab, which returns the same key (making the browser's secret on a first visit), and the host restores what it kept under it. The detour only happens when the page is reachable.
 - The host id is the host's public key, and the host signs every game address it sends to the relay. The relay only hands a key to an address the host signed, so another game can't collect keys meant for this host.
+- Songs from files are kept too (their 30-second clips), and come back by themselves. When a browser isn't recognised (private window, cleared data, another browser), **Bring back my songs** in the Files tab adds the ones saved under the player's name. Anyone who types that name can do it. Clips no remembered player has are deleted after 90 days.
 - "Log out" forgets the player's Spotify login on that host, and "Remove all Deezer music" forgets their Deezer music. Logins unused for 90 days are forgotten. Whoever runs the host keeps its players' Spotify logins on their computer: only remember people who trust the host.
 
 ## Who hears what
@@ -117,12 +120,12 @@ npm start         # server only, http://127.0.0.1:3000
 | --- | --- |
 | `server.js` | Express + Socket.IO, sessions, Spotify login, host-only setup |
 | `lib/room.js` | Room state machine, reading everyone's music, rounds, scoring, removing players |
-| `lib/blend.js` | Equal share of rounds per player, random and mixed |
+| `lib/blend.js` | Equal share of rounds per player, random and mixed; what happens when someone runs out of songs |
 | `lib/spotify.js` | Spotify login (PKCE), playlists / liked songs sampling, pasted-song look-up |
 | `lib/remember.js` | Remembered logins: the host's key pair and the players it remembers |
 | `lib/deezer.js` | 30-second clips, Deezer profiles/playlists, artist songs, public song-link look-up |
 | `lib/names.js` | Japanese artist names in English (MusicBrainz, kana romanization) |
-| `lib/localsongs.js` | Songs from players' own files: the uploaded 30-second clips and covers, kept in `.data/local` and served from `/media/` |
+| `lib/localsongs.js` | Songs from players' own files: the uploaded 30-second clips and covers, kept in the save folder and served from `/media/` |
 | `public/localfiles.js` | The Files tab's work in the browser: tags (MP4/M4A, MP3), cutting the 30-second clip, the cover |
 | `public/` | The game page (vanilla JS), visual effects, Spotify web player |
 | `docs/` | GitHub Pages: the fixed Spotify login relay (`docs/callback/`) and the "log in once" page (`docs/remember/`) |
@@ -130,4 +133,5 @@ npm start         # server only, http://127.0.0.1:3000
 | `lib/backuplink.js` | The backup public link (Tunnelmole), and what keeps visitors apart from the host |
 | `scripts/launch.js` | One-click host: dependencies, tunnel, server, browser (also the exe's entry point) |
 | `scripts/build-exe.js` | Builds `dist/Earworm.exe` (Node single executable with the game embedded) |
+| `lib/saves.js` | Adds the saves the source version kept in the project folder to the shared save folder, once |
 | `lib/paths.js` | Where game files and settings live (project folder, or `%LOCALAPPDATA%\Earworm` for the exe) |

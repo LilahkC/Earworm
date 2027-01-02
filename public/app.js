@@ -689,7 +689,7 @@ function findBox(me) {
     : F.state === 'loading' ? '<p class="small muted" role="status">Searching…</p>'
     : F.state === 'ready' ? `<p class="small muted" role="status">Nothing found for “${esc(F.q.trim())}”.</p>` : '';
   return `<div class="find">
-      <input class="input" id="music-find" placeholder="Search music, or paste a link" aria-label="Search a song, artist, album or playlist, or paste a Spotify or Deezer link" value="${esc(F.q)}" autocomplete="off" spellcheck="false" enterkeyhint="search">
+      <input class="input" id="music-find" placeholder="Search music, or paste links" aria-label="Search a song, artist, album or playlist, or paste Spotify or Deezer links" value="${esc(F.q)}" autocomplete="off" spellcheck="false" enterkeyhint="search">
       ${F.q ? '<button type="button" class="find-clear" data-action="find-clear" aria-label="Clear the search" title="Clear">✕</button>' : ''}
     </div>${body}`;
 }
@@ -713,6 +713,31 @@ function musicCard(me) {
   </section>`;
 }
 
+/**
+ * The Spotify tab without a login. Spotify lets only a few people log in, but one of them in the
+ * room is enough to read everyone's playlist links: so the links come first, the login after.
+ */
+function spotifyByLink(me) {
+  const loggedIn = S.room.players.filter((p) => p.spotify && p.connected);
+  const reader = loggedIn.find((p) => p.id === S.room.hostId) || loggedIn[0];
+  const host = S.me?.host;
+  const links = reader
+    ? `<b>Bring your playlists, no login needed</b>
+      <ol class="link-steps">
+        <li><span class="step" aria-hidden="true">1</span><span>In Spotify, open one of your playlists: <b>•••</b> → <b>Share</b> → <b>Copy link to playlist</b>.</span></li>
+        <li><span class="step" aria-hidden="true">2</span><span>Paste it in the box above. Several links at once work too.</span></li>
+      </ol>
+      <div class="link-state row small"><span class="yes" aria-hidden="true">✓</span><span class="spacer"><b>${esc(reader.name)}</b> is logged in to Spotify, so your links work.</span></div>
+      <p class="small muted" style="margin:8px 0 0">Public playlists that people made. Not Liked Songs, nor the ones made by Spotify.</p>`
+    : `<b>Bring your playlists</b>
+      <div class="link-state row wrap small" style="margin-top:10px"><span class="spacer"><b>Nobody here is logged in to Spotify yet</b>, so playlist links can’t be read. ${host ? 'Log in below' : 'Ask the host to log in'}, or use Deezer: its profile link brings all your public playlists at once.</span>
+        <button class="btn btn-small" data-action="music-tab" data-tab="deezer">Use Deezer</button></div>`;
+  return `${links}
+    ${spotLinks(me)}
+    <div class="link-login row wrap"><span class="spacer small">${host ? '<b>Your own account:</b> <span class="muted">log in for your Liked Songs, all your playlists, and full songs with Premium.</span>' : '<b>On the host’s list?</b> <span class="muted">Log in for your Liked Songs, and full songs with Premium (5 friends at most).</span>'}</span>
+      <a class="btn btn-spotify btn-small" href="${loginHref()}" aria-label="Log in with Spotify">${spotifyIcon()} Log in</a></div>`;
+}
+
 /** Spotify playlists added by link (with or without a Spotify login). A click takes one away. */
 function spotLinks(me) {
   const lists = me?.spotLists || [];
@@ -729,10 +754,7 @@ function spotLinks(me) {
 function spotifyTab(me) {
   if (!me?.spotify) {
     if (!S.me?.spotifyConfigured) return `<p class="muted small">Spotify isn’t set up on this game yet. Use Deezer or the Top Charts.</p>`;
-    return `<p class="muted small">Log in with Spotify to pick your playlists and liked songs (full songs with Premium).</p>
-      <a class="btn btn-spotify" href="${loginHref()}">${spotifyIcon()} Log in with Spotify</a>
-      <p class="small muted" style="margin:10px 0 0">No login? Paste a public Spotify playlist link in the box above (it works while someone here is logged in to Spotify), or use the Paste tab.</p>
-      ${spotLinks(me)}`;
+    return spotifyByLink(me);
   }
   const src = me.sources;
   const lib = S.library;
@@ -898,6 +920,26 @@ function pasteTab(me) {
     <p class="small muted" style="margin:10px 0 0">Paste several times to add more playlists. Phones can’t copy whole lists, so use a computer.</p>`;
 }
 
+/** Songs from files that the host's computer keeps under this name: asked again when the name or the list changes. */
+function savedFiles(me) {
+  const asked = `${S.room?.code}|${me?.name}|${me?.local?.count || 0}`;
+  if (S.savedFiles?.asked !== asked) {
+    S.savedFiles = { asked, count: S.savedFiles?.count || 0, lastUsed: S.savedFiles?.lastUsed };
+    socket.timeout(8000).emit('local:saved', {}, (err, res) => {
+      if (S.savedFiles.asked !== asked) return; // asked again since
+      const count = (!err && res?.ok && res.count) || 0;
+      const changed = count !== S.savedFiles.count;
+      Object.assign(S.savedFiles, { count, lastUsed: res?.lastUsed });
+      if (changed) render();
+    });
+  }
+  const { count, lastUsed } = S.savedFiles;
+  if (!count || LOCAL.job) return '';
+  const day = lastUsed ? new Date(lastUsed).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' }) : null;
+  return `<div class="local-saved row wrap"><span class="spacer small"><b>${plural(count, 'song')}</b> saved here under your name${day ? `, last used ${day}` : ''}</span>
+      <button class="btn btn-small" data-action="local-bring">Bring back my songs</button></div>`;
+}
+
 /** Songs from files on this device: each one's clip is cut here and sent to the game. */
 function localTab(me) {
   const L = me?.local;
@@ -913,6 +955,7 @@ function localTab(me) {
         <span class="small muted">or drop them here</span>
       </div>
     </div>
+    ${savedFiles(me)}
     ${job ? `<div class="local-progress" role="status">
         <div class="row"><span class="spacer small">Adding ${Math.min(job.done + 1, job.total)} of ${job.total}${job.current ? ` · <span class="muted">${esc(job.current)}</span>` : ''}</span>
           <button class="btn btn-small btn-ghost" data-action="local-stop">Stop</button></div>
@@ -1162,12 +1205,16 @@ function submitRounds(text) {
 const START_LABEL = { intro: 'From the start', middle: 'Mid-song', random: 'Random' };
 const COMMON_LABEL = { mix: 'Saved for last', first: 'A few first', only: 'Only those' };
 
+// Someone hasn't enough songs for their share of the rounds.
+const RUN_OUT_LABEL = { fill: 'Others play more', stop: 'Stop there', loop: 'Loop them' };
+
 /** Step 2: the game settings (the host changes them; the others see the same controls, locked), and the blend. */
 function settingsCard(r, host) {
   // Players still reconnecting don't bring songs to the next game.
-  const contributors = r.players.filter((p) => p.connected && hasMusic(p));
+  const only = r.players.find((p) => p.id === r.settings.onlyFrom) || null; // "Whose music": one player's, or everyone's
+  const contributors = only ? [only] : r.players.filter((p) => p.connected && hasMusic(p));
   const parts = contributors.map((p) => ({ id: p.id, name: p.name, n: p.estimate }));
-  const useCharts = r.settings.charts || !contributors.length;
+  const useCharts = !only && (r.settings.charts || !contributors.length);
   if (useCharts) parts.push({ id: 'charts', name: 'Top Charts', n: 100 });
   const st = r.settings;
   // Everyone sees the host's choices; only the host can press them.
@@ -1190,11 +1237,22 @@ function settingsCard(r, host) {
   const n = parts.length;
   const each = Math.floor(st.rounds / n);
   const split = st.rounds % n ? `${each}–${each + 1}` : `${each}`;
-  const blendText = contributors.length
+  const blendText = only
+    ? !hasMusic(only)
+      ? `${only.name} hasn’t added any music yet.`
+      : `Only ${only.name}’s songs, in random order${st.sharedOnly ? ', and only the ones someone else here has too' : ''}. Everyone plays.`
+    : contributors.length
     ? st.sharedOnly
       ? `Only songs at least two of you have (in the lists you picked or anywhere in your libraries), ${split} each out of ${st.rounds} where there are enough.`
       : `Same number of songs for everyone: ${split} each out of ${st.rounds}, in random order${st.preferShared ? ', with a few songs you have in common first' : ''}.`
     : 'Nobody has added music yet, so the game uses the Top Charts.';
+  // Said before the game: whose songs won't be enough for their share, and what happens then.
+  const few = contributors.some(hasMusic) && !st.sharedOnly ? parts.filter((p) => p.n < each) : [];
+  const fewText = few.length ? ` ${few.map((p) => `${p.name} has ${p.n}`).join(', ')}: ${{
+    fill: n > few.length ? 'the others play more songs to make up for it.' : 'the game is shorter.',
+    stop: `the game stops at about ${st.rounds - few.reduce((s, p) => s + each - p.n, 0)} songs.`,
+    loop: 'they come back in a new random order each time.',
+  }[st.runOut]}` : '';
 
   const extras = [
     ['charts', 'Mix in the Top Charts', 'Top Charts mixed in'],
@@ -1204,15 +1262,19 @@ function settingsCard(r, host) {
   // Songs at least two players have: saved for last (each player's own songs go first), a few first, or nothing else.
   const common = st.sharedOnly ? 'only' : st.preferShared ? 'first' : 'mix';
   const commonSeg = `<div class="seg" role="group" aria-label="Songs in common">${Object.entries(COMMON_LABEL).map(([o, text]) => `<button id="set-common-${o}" aria-pressed="${common === o}" class="${common === o ? 'on' : ''}" data-action="set-common" data-value="${o}" ${lock}>${text}</button>`).join('')}</div>`;
-  const extraOn = [common === 'only' ? 'Only songs in common' : common === 'first' ? 'Songs in common first' : null, ...extras.filter(([k]) => st[k]).map(([, , short]) => short)].filter(Boolean);
+  const extraOn = [common === 'only' ? 'Only songs in common' : common === 'first' ? 'Songs in common first' : null, { stop: 'Stops when songs run out', loop: 'Songs loop' }[st.runOut], ...extras.filter(([k]) => st[k]).map(([, , short]) => short)].filter(Boolean);
+  // Someone without music can't be picked yet, but their name is there: it's an option for later.
+  const whose = [{ id: '', name: 'Everyone', ok: true }, ...here.map((p) => ({ id: p.id, name: p.name, ok: hasMusic(p) }))];
+  const whoseSeg = `<div class="seg names" role="group" aria-label="Whose music">${whose.map((w) => { const on = w.id === (st.onlyFrom || ''); return `<button id="set-from-${esc(w.id || 'all')}" aria-pressed="${on}" class="${on ? 'on' : ''}" data-action="set-from" data-id="${esc(w.id)}" ${host && (w.ok || on) ? '' : 'disabled'} title="${esc(w.ok ? w.name : `${w.name} hasn’t added any music yet`)}">${esc(w.name)}</button>`; }).join('')}</div>`;
   const controls = `<div class="settings ${host ? '' : 'locked'}">
+        ${here.length > 1 || only ? `<div class="setting"><span>Whose music</span>${whoseSeg}</div>` : ''}
         <div class="setting"><span>Songs</span><span class="rounds-pick">${seg('rounds', 'Number of songs', ROUND_OPTIONS)}${roundsBox(r, host)}</span></div>
         <div class="setting"><span>Time to answer</span>${seg('roundTime', 'Time to answer', TIME_OPTIONS, (o) => `${o}s`)}</div>
         <div class="setting"><span>Answers to pick from</span>${seg('choices', 'Answers to pick from', CHOICE_OPTIONS)}</div>
         <div class="setting"><span>Songs start</span>${seg('startAt', 'Where songs start', ['intro', 'middle', 'random'], (o) => START_LABEL[o])}</div>
         <div class="setting"><span>Speed round <small class="muted">a few seconds, twice</small></span>${seg('speed', 'Speed round: seconds heard, twice', [0, 1, 3, 5], (o) => (o ? `${o}s` : 'Off'))}</div>
         <button class="fold ${S.moreOpts ? 'open' : ''}" data-action="more-opts" aria-expanded="${!!S.moreOpts}"><span><b>More options</b> · ${extraOn.join(', ') || 'songs in common, Top Charts, no repeats'}</span></button>
-        ${S.moreOpts ? `<div class="setting"><span>Songs in common</span>${commonSeg}</div>${extras.map(([k, label]) => `<div class="setting"><span>${label}</span>${tog(k, label)}</div>`).join('')}` : ''}
+        ${S.moreOpts ? `<div class="setting"><span>Songs in common</span>${commonSeg}</div><div class="setting"><span>If someone runs out of songs</span>${seg('runOut', 'If someone runs out of songs', Object.keys(RUN_OUT_LABEL), (o) => RUN_OUT_LABEL[o])}</div>${extras.map(([k, label]) => `<div class="setting"><span>${label}</span>${tog(k, label)}</div>`).join('')}` : ''}
       </div>`;
 
   return `<section class="card glass settings-card">
@@ -1223,7 +1285,7 @@ function settingsCard(r, host) {
     <div class="blend">
       <div class="blend-bar" aria-hidden="true">${parts.map((p) => `<span style="flex-grow:1;--c:${colorOf(p.id)};${phaseDelay(3000)}" title="${esc(p.name)}"></span>`).join('')}</div>
       <div class="blend-legend">${parts.map((p) => `<span><i style="background:${colorOf(p.id)}"></i>${esc(p.name)} <span class="muted">${p.id === 'charts' ? 'top 100' : `~${fmt(p.n)}`}</span></span>`).join('')}</div>
-      <p class="small muted" style="margin:8px 0 0">${esc(blendText)} ${esc(audioNote)}</p>
+      <p class="small muted" style="margin:8px 0 0">${esc(blendText + fewText)} ${esc(audioNote)}</p>
     </div>
   </section>`;
 }
@@ -2544,6 +2606,18 @@ const actions = {
   'local-pick'() { document.getElementById('local-files')?.click(); },
   'local-folder'() { document.getElementById('local-folder')?.click(); },
   'local-stop'() { LOCAL.stop = true; LOCAL.queue = []; if (LOCAL.job) LOCAL.job.total = LOCAL.job.done + 1; render(); },
+  'local-bring'(e, el) {
+    el.disabled = true;
+    socket.timeout(15000).emit('local:bring', {}, (err, res) => {
+      if (!err && res?.ok) {
+        toast(`${plural(res.added, 'song')} back in the blend`);
+        announce(`${plural(res.added, 'song')} back in the blend`);
+      } else {
+        toast(res?.error || 'The game didn’t answer. Try again.', 6000);
+        render();
+      }
+    });
+  },
   'local-remove'(e, el) { socket.emit('local:remove', { key: el.dataset.key }); },
   'local-clear'() {
     const n = myPlayer()?.local?.count || 0;
@@ -2718,6 +2792,7 @@ const actions = {
     renderChatList();
     (S.chatOpen ? $chat.querySelector('#chat-input') : $chatFab).focus();
   },
+  'set-from'(e, el) { socket.emit('settings:set', { onlyFrom: el.dataset.id || null }); },
   'set-common'(e, el) {
     const v = el.dataset.value;
     socket.emit('settings:set', { preferShared: v === 'first', sharedOnly: v === 'only' });
@@ -2781,6 +2856,7 @@ function clearFind() {
 let findTimer = null;
 const ANY_LINK = /https?:\/\/|spotify:|open\.spotify\.com|deezer\.com\//i;
 const SPOTIFY_LIST = /spotify\.com\/\S*playlist\/|spotify:playlist:/i;
+const SPOTIFY_SONG = /open\.spotify\.com\/\S*track\/|spotify:track:/i;
 
 /** Typing in the search box: the results come a moment after the last key. */
 function findTyped(q) {
@@ -2824,12 +2900,13 @@ function submitLink(text) {
   const seq = ++F.seq;
   const done = () => { if (F.seq === seq) clearFind(); };
   const tab = (name) => { S.musicTab = name; };
-  if (/open\.spotify\.com\/\S*track\/|spotify:track:/i.test(text)) {
+  if (SPOTIFY_LIST.test(text)) {
+    tab('spotify');
+    submitSpotifyLists(text, done);
+    if (SPOTIFY_SONG.test(text)) submitSongs(text); // both kinds pasted together
+  } else if (SPOTIFY_SONG.test(text)) {
     tab('paste');
     submitSongs(text, done);
-  } else if (SPOTIFY_LIST.test(text)) {
-    tab('spotify');
-    submitSpotifyList(text, done);
   } else if (DEEZER_LINK.test(text)) {
     tab('deezer');
     submitDeezer(text, done);
@@ -2845,15 +2922,16 @@ function submitLink(text) {
   render();
 }
 
-function submitSpotifyList(text, done) {
-  socket.timeout(30000).emit('spotlist:add', { text }, (err, res) => {
+/** Spotify playlist links, one or several. */
+function submitSpotifyLists(text, done) {
+  socket.timeout(60000).emit('spotlist:add', { text }, (err, res) => {
     done?.();
-    if (!err && res?.ok) {
-      toast(`Added “${res.added}” from Spotify`, 4000);
-      announce(`Added ${res.added} from Spotify`);
-    } else {
-      toast(res?.error || 'Spotify didn’t answer. Try again in a moment.', 8000);
-    }
+    const added = (!err && res?.added) || [];
+    const failed = (!err && res?.failed) || ['Spotify didn’t answer. Try again in a moment.'];
+    const got = added.length === 1 ? `Added “${added[0]}” from Spotify` : added.length ? `Added ${added.length} playlists from Spotify` : '';
+    const missed = failed.length ? (got ? `. ${plural(failed.length, 'link')} didn’t work: ${failed[0]}` : failed[0]) : '';
+    toast(got + missed, missed ? 8000 : 4000);
+    if (got) announce(got);
     render();
   });
 }
@@ -2884,9 +2962,12 @@ function submitPaste() {
     S.pasteDraft = '';
     return submitDeezer(text); // a Deezer link pasted in the Spotify box: handle it anyway
   }
-  if (SPOTIFY_LIST.test(text) && !/track\/|spotify:track:/.test(text)) {
-    S.pasteDraft = '';
-    return submitSpotifyList(text); // and a playlist link
+  if (SPOTIFY_LIST.test(text)) {
+    submitSpotifyLists(text); // and playlist links, alone or among the songs
+    if (!SPOTIFY_SONG.test(text)) {
+      S.pasteDraft = '';
+      return;
+    }
   }
   submitSongs(text, () => { S.pasteDraft = ''; });
 }

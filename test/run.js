@@ -16,6 +16,7 @@ import { normalizeSpotifyTrack, trackKey, cleanTitle, extractTrackIds, shuffle, 
 import { SpotifyClient, spotifyPause, tokenHooks } from '../lib/spotify.js';
 import { createRememberStore } from '../lib/remember.js';
 import { createHistory, markHeard } from '../lib/history.js';
+import { bringSaves, mergeRemembered, mergeHeard } from '../lib/saves.js';
 import { resolvePreview, parseDeezerLink, deezerProfile, deezerCollectionTracks, artistTracks, lookupSpotifyIdsPublicly, normalizeDeezerTrack, deezerSearch, deezerCollection, deezerListPage } from '../lib/deezer.js';
 import { Room, makeChoices, sharedArtists, withoutFeat, COUNTDOWN_MS, REVEAL_MS, bestOf, localTrack, publicTrack, REACTION_POOL, REACTIONS_SHOWN, CHAT_KEEP, CHAT_MAX, NIGHT_BEST_OF_SHOWN } from '../lib/room.js';
 import { LibraryIndex } from '../lib/libindex.js';
@@ -30,6 +31,7 @@ process.env.EARWORM_REMEMBER_FILE = tmpFile('remember');
 process.env.EARWORM_HISTORY_FILE = tmpFile('heard');
 // Clips uploaded from players' files: a throwaway folder too.
 process.env.EARWORM_LOCAL_DIR = path.join(os.tmpdir(), `earworm-test-${process.pid}-local`);
+process.env.EARWORM_SAVE_DIR = path.join(os.tmpdir(), `earworm-test-${process.pid}-saves`); // whatever isn't covered by the three above
 let failures = 0;
 async function test(name, fn) {
   const t0 = Date.now();
@@ -354,6 +356,58 @@ await test('a title that only starts like another isn’t the same song', () => 
   }
 });
 
+await test('Japanese titles are translated even when an artist’s name takes long to look up', async () => {
+  const songs = ['花束', '共犯', '告白', '結び'].map((title, i) => ({ ...T(title, i ? 'Latin name' : '遅い名前'), spotifyId: `j${String(i).padStart(21, '0')}`, deezerId: i + 1, preview: 'https://clip' }));
+  const latin = ['Yoru', 'Asa', 'Hiru'].map((t) => T(t, 'x'));
+  const room = new Room('JPSL', {
+    emit: () => {}, spotifyFor: () => null,
+    publicLookup: async (list) => songs.filter((s) => list.includes(s.spotifyId)),
+    deezer: { ...DEEZER_NONE, artistTracks: async () => latin },
+    toEnglish: () => new Promise(() => {}), // the name service never answers
+    romanizeTitle: async (t) => (isJapanese(t) ? `Romaji ${songs.findIndex((s) => s.title === t)} (${t})` : t),
+  });
+  for (const id of ['yes', 'no']) room.join({ id, name: id, spotify: false }, id);
+  room.setTranslate('no', false);
+  room.addPasted('yes', songs.map((s) => `https://open.spotify.com/track/${s.spotifyId}`).join('\n'));
+  await sleep(50);
+  room.setSettings('yes', { rounds: 4 });
+  room.setReady('no', true);
+  await room.start('yes');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.ok(room.game.rounds.every((r) => /^Romaji \d \(/.test(r.tr?.titles.get(r.track.title))), 'every title, not only those of later rounds');
+  // The same song under Deezer's spelling isn't a wrong answer.
+  for (let i = 0; i < 20; i++) assert.ok(!makeChoices({ ...T('共犯', 'x'), romaji: 'Kyōhan' }, [], [...latin, T('Kyohan', 'x'), T('Kyohan (Live)', 'x')]).some((c) => /kyohan/i.test(c.title)));
+  // Only the answer is in Japanese: nothing may give it away, whoever looks.
+  const r = room.game.rounds[room.game.index];
+  r.choices = makeChoices(r.track, [], latin);
+  for (const id of ['yes', 'no']) {
+    const titles = room.view(id).game.choices.map((c) => c.title);
+    assert.ok(titles.every((t) => !isJapanese(t)), `${id}: ${titles.join(', ')}`);
+  }
+  // All of them in Japanese: as each player wants them.
+  r.choices = songs.map((s, i) => ({ id: 'abcd'[i], title: s.title, artist: 'x', artists: ['x'], correct: !i }));
+  r.tr.titles = new Map(songs.map((s, i) => [s.title, `Romaji ${i} (${s.title})`]));
+  assert.equal(room.view('yes').game.choices[1].title, 'Romaji 1 (共犯)');
+  assert.equal(room.view('no').game.choices[1].title, '共犯');
+  room.destroy();
+});
+
+await test('a Japanese title that Deezer writes in Latin letters finds its clip', async () => {
+  for (const [title, artist, s, is] of [['花束', 'back number', 286, /hanataba/i], ['しわあわせ', 'Vaundy', 274, /shiwaawase/i], ['夜の踊り子', 'sakanaction', 303, /odoriko/i]]) {
+    const hit = await resolvePreview(T(title, artist, { durationMs: s * 1000 }));
+    assert.ok(hit?.preview, title);
+    const found = await (await fetch(`https://api.deezer.com/track/${hit.deezerId}`)).json();
+    assert.match(found.title, is);
+    assert.ok(Math.abs(found.duration - s) <= 3, `${title}: the studio version (${found.duration} s)`);
+  }
+});
+
+await test('pasted links: several artists are several names, a name with a comma stays one', async () => {
+  const [one, many] = await lookupSpotifyIdsPublicly(['5hVghJ4KaYES3BFUATCYn0', '6habFhsOp2NvshLv26DqMb']);
+  assert.deepEqual(one.artists, ['Tyler, The Creator']);
+  assert.ok(many.artists.length > 1 && many.artists.every((a) => !a.includes(',')), many.artists.join(' + '));
+});
+
 await test('an artist whose name is inside another’s isn’t the same artist', () => {
   // "-M-" is just "m" without its dashes: his song was a wrong answer for every artist with an m.
   for (const [a, b] of [['-M-', 'Lamp'], ['-M-', 'Minnie'], ['-M-', 'm.o.v.e'], ['-M-', 'M. Pokora'], ['IU', 'Belgium'], ['Air', 'Fairground'], ['Seal', 'Sealife'], ['嵐', '五十嵐はるみ']]) {
@@ -473,6 +527,7 @@ await test('kana-only names are romanized; kanji is left to MusicBrainz', () => 
 });
 
 await test('Japanese titles become “Romaji (original)”, others stay as they are', async () => {
+  assert.match(await romanizeTitle('らびゅー'), /^Raby.+ \(らびゅー\)$/, 'not in the dictionary: read by its letters');
   assert.equal(await romanizeTitle('夜に駆ける'), 'Yoru ni Kakeru (夜に駆ける)');
   assert.equal(await romanizeTitle('アイドル'), 'Aidoru (アイドル)');
   assert.equal(await romanizeTitle('Lemon'), 'Lemon');
@@ -1028,6 +1083,13 @@ await test('Spotify playlist links: read with anyone’s login, never someone el
   assert.match((await room.addSpotifyList('g', link('C'))).error, /private/);
   assert.equal((await room.addSpotifyList('host', link('C'))).ok, true, 'their own login may see it');
   assert.match((await room.addSpotifyList('g', link('D'))).error, /made by Spotify/);
+  // Several at once, as a one-line box leaves them: glued together, one twice, one that can't be read.
+  room.removeSpotifyList('g', id('A'));
+  room.removeSpotifyList('g', id('B'));
+  const many = await room.addSpotifyLists('g', `${link('A')}?si=123${link('D')}${link('B')}?si=4 spotify:playlist:${id('A')}`);
+  assert.deepEqual([many.ok, many.added, many.failed.length], [true, ['List A', 'List B'], 1]);
+  assert.match(many.failed[0], /made by Spotify/);
+  assert.equal((await room.addSpotifyLists('g', 'no link here')).ok, false);
   const me = room.view('g').players.find((p) => p.id === 'g');
   assert.deepEqual(me.spotLists.map((x) => x.name), ['List A', 'List B']);
   assert.equal(me.estimate, 24);
@@ -2659,6 +2721,135 @@ await test('a 50-round game: 3 players, 17-17-16, one song per artist, every Lik
   assert.deepEqual([...liked], [ids[0], ids[40], ids[80]]);
 });
 
+await test('whose music: one player’s songs only, for everyone', async () => {
+  const of = { a: lib('a', 30), b: [...lib('b', 30), ...lib('a', 30).slice(0, 6)], c: [] };
+  const asked = [];
+  const mk = (code) => {
+    const room = new Room(code, { emit: () => {}, spotifyFor: (id) => ({ playlistTracks: async () => { asked.push(id); return of[id].map((t, i) => ({ ...t, spotifyId: `${id}${i}`, preview: 'https://clip', deezerId: 1 })); }, searchTrack: async () => null, likedAmong: async () => new Set() }), deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n, romanizeTitle: async (t) => t });
+    for (const id of ['a', 'b', 'c']) {
+      room.join({ id, name: id.toUpperCase(), spotify: true }, id);
+      if (id !== 'c') room.setSources(id, { liked: false, playlists: [{ id: `pl${id}`, name: 'x', total: of[id].length }] });
+      room.setReady(id, true);
+    }
+    return room;
+  };
+  const room = mk('FROM');
+  room.setSettings('b', { onlyFrom: 'b' });
+  assert.equal(room.settings.onlyFrom, null, 'only the host chooses');
+  room.setSettings('a', { onlyFrom: 'nobody' });
+  assert.equal(room.settings.onlyFrom, null);
+  room.setSettings('a', { onlyFrom: 'b', charts: true, rounds: 10 });
+  asked.length = 0;
+  await room.start('a');
+  assert.equal(room.state, 'playing', room.notice || '');
+  assert.deepEqual([...new Set(room.game.rounds.flatMap((r) => r.owners))], ['b'], 'not the host’s, nor the Top Charts');
+  assert.equal(room.game.rounds.length, 10);
+  assert.ok(asked.includes('b'));
+  assert.equal(room.view('c').players.length, 3, 'everyone plays');
+  room.destroy();
+  // With "only songs in common": the songs of that player that someone else has.
+  const shared = mk('FROS');
+  shared.setSettings('a', { onlyFrom: 'b', sharedOnly: true, rounds: 10 });
+  await shared.start('a');
+  assert.equal(shared.game?.rounds.length, 6, shared.notice || '');
+  assert.ok(shared.game.rounds.every((r) => r.owners.includes('a') && r.owners.includes('b')));
+  shared.destroy();
+  // Nothing added, or gone: said, and back to everyone's.
+  const none = mk('FRON');
+  none.setSettings('a', { onlyFrom: 'c' });
+  await none.start('a');
+  assert.equal(none.state, 'lobby');
+  assert.match(none.notice, /C hasn’t added any music yet/);
+  none.remove('c');
+  assert.equal(none.settings.onlyFrom, null);
+  none.setSettings('a', { onlyFrom: 'b' });
+  none.setSettings('a', { onlyFrom: null });
+  assert.equal(none.settings.onlyFrom, null);
+  none.destroy();
+});
+
+await test('someone with 10 songs for 25 rounds: the others play more, the game stops there, or their songs loop', async () => {
+  const game = (runOut, { mine = 10, pal = 200, want = 50, ...opts } = {}) => pickBalanced([{ playerId: 'me', tracks: lib('me', mine) }, { playerId: 'pal', tracks: lib('pal', pal) }], { want, isPlayable: yes, runOut, ...opts });
+  const of = (picked, id) => picked.filter((t) => t.drawnFor === id);
+  const fill = await game('fill');
+  assert.deepEqual([of(fill.picked, 'me').length, of(fill.picked, 'pal').length], [10, 40]);
+  assert.deepEqual(fill.short, [{ id: 'me', found: 10, missing: 15 }]);
+  const stop = await game('stop');
+  assert.deepEqual([of(stop.picked, 'me').length, of(stop.picked, 'pal').length], [10, 25]);
+  assert.equal(new Set(stop.picked.map((t) => t.key)).size, 35, 'every song once');
+  const orders = new Set();
+  for (let run = 0; run < 60; run++) {
+    const { picked } = await game('loop');
+    const line = of(picked, 'me').map((t) => t.key);
+    assert.deepEqual([line.length, of(picked, 'pal').length, picked.length], [25, 25, 50]);
+    for (const part of [line.slice(0, 10), line.slice(10, 20)]) assert.equal(new Set(part).size, 10, 'all of them before any comes back');
+    assert.equal(new Set(line.slice(20)).size, 5);
+    assert.notDeepEqual(line.slice(0, 10), line.slice(10, 20), 'a new order');
+    for (let i = 1; i < line.length; i++) assert.ok(!line.slice(Math.max(0, i - 3), i).includes(line[i]), 'never just heard');
+    for (let i = 1; i < 50; i++) assert.notEqual(picked[i].key, picked[i - 1].key);
+    assert.equal(new Set(of(picked, 'pal').map((t) => t.key)).size, 25, 'the other’s songs don’t repeat');
+    orders.add(line.join());
+  }
+  assert.ok(orders.size > 55, 'random each game');
+  // Both short, one song only, nothing to loop, songs in common first, and enough songs for everyone.
+  assert.equal((await game('loop', { mine: 10, pal: 7 })).picked.length, 50);
+  assert.equal((await game('stop', { mine: 10, pal: 7 })).picked.length, 17);
+  assert.equal(of((await game('loop', { mine: 1, want: 10 })).picked, 'me').length, 5);
+  const none = await game('loop', { want: 10, isPlayable: async (t) => (t.key.startsWith('me') ? null : {}) });
+  assert.deepEqual([of(none.picked, 'me').length, of(none.picked, 'pal').length], [0, 10], 'no song that can be played: the others');
+  const both = lib('common', 4);
+  const first = await pickBalanced([{ playerId: 'me', tracks: [...lib('me', 3), ...both] }, { playerId: 'pal', tracks: [...lib('pal', 100), ...both] }], { want: 40, preferShared: true, isPlayable: yes, runOut: 'loop' });
+  assert.equal(first.picked.length, 40);
+  assert.ok(first.picked.slice(0, 2).every((t) => t.owners.length > 1), 'songs in common still open the game');
+  for (const o of ['stop', 'loop']) assert.equal(new Set((await game(o, { want: 20 })).picked.map((t) => t.key)).size, 20, 'enough songs: nothing changes');
+});
+
+await test('games that can’t be split evenly: nobody is left out several times in a row', async () => {
+  const songs = (id, n) => ({ playerId: id, tracks: lib(id, n) });
+  const play = async (players, want, games, owed) => {
+    const out = [];
+    for (let g = 0; g < games; g++) {
+      const { picked } = await pickBalanced(players.map((id) => songs(id, 40)), { want, isPlayable: yes, owed });
+      out.push(players.map((id) => picked.filter((t) => t.drawnFor === id).length));
+    }
+    return out;
+  };
+  const sum = (games, i) => games.reduce((n, g) => n + g[i], 0);
+  for (let run = 0; run < 20; run++) {
+    const one = await play(['me', 'pal'], 1, 10, new Map());
+    for (let g = 0; g < 10; g += 2) assert.equal(one[g][0] + one[g + 1][0], 1, `1 song, two players: every other game (${one.map((x) => x[0]).join('')})`);
+    const three = await play(['a', 'b', 'c'], 10, 6, new Map());
+    for (const i of [0, 1, 2]) assert.equal(sum(three, i), 20, '10 songs, three players: even after three games');
+  }
+  // Also when Earworm is started again between the games (new room, new player ids, same names).
+  const file = tmpFile('owed');
+  const turns = [];
+  for (let g = 0; g < 8; g++) {
+    const room = new Room(`OWE${g}`, { emit: () => {}, spotifyFor: () => null, history: createHistory(file), publicLookup: async (l) => l.map((id) => ({ ...T(`Song ${id}`, `Artist ${id}`), spotifyId: id, deezerId: 1, preview: 'https://clip' })), deezer: { ...DEEZER_NONE }, toEnglish: async (n) => n, romanizeTitle: async (t) => t });
+    const ids = ['x', 'y'].map((p) => `${p}${g}`);
+    ids.forEach((id, i) => room.join({ id, name: ['Me', 'Pal'][i], spotify: false }, id));
+    ids.forEach((id, i) => room.addPasted(id, Array.from({ length: 6 }, (_, n) => `https://open.spotify.com/track/${i}${n}${'z'.repeat(20)}`).join('\n')));
+    await sleep(30);
+    room.setSettings(ids[0], { rounds: 1 });
+    room.setReady(ids[1], true);
+    await room.start(ids[0]);
+    assert.equal(room.state, 'playing', room.notice || '');
+    turns.push(ids.indexOf(room.game.rounds[0].owners[0]));
+    room.destroy();
+  }
+  for (let g = 0; g < 8; g += 2) assert.equal(turns[g] + turns[g + 1], 1, `every other launch: ${turns.join('')}`);
+  fs.rmSync(file, { force: true });
+  // Who starts is still a matter of chance, and someone who joins later isn't owed the games before.
+  const first = [];
+  for (let i = 0; i < 200; i++) first.push((await play(['me', 'pal'], 1, 1, new Map()))[0][0]);
+  const mine = first.filter(Boolean).length;
+  assert.ok(mine > 60 && mine < 140, `${mine} of 200`);
+  const owed = new Map();
+  await play(['me', 'pal'], 1, 9, owed);
+  const late = await play(['me', 'pal', 'new'], 1, 9, owed);
+  assert.ok(sum(late, 2) >= 2 && sum(late, 2) <= 4, `${sum(late, 2)} of 9`);
+});
+
 await test('50 rounds from one player’s pasted songs alone', async () => {
   const ids = Array.from({ length: 600 }, (_, i) => `r${String(i).padStart(21, '0')}`);
   const publicLookup = async (list) => list.map((id) => ({ ...T(`Song ${id}`, `Artist ${id}`), spotifyId: id, deezerId: 1, preview: 'https://clip' }));
@@ -2729,6 +2920,96 @@ await test('an empty or malformed message is dropped: the server and its games g
   assert.equal(server.exitCode, null, serverLog.slice(-600));
   assert.equal((await fetch(`http://127.0.0.1:${PORT}/`)).status, 200);
   c.sock.close();
+});
+
+const WAV = (n) => Buffer.concat([Buffer.from('RIFF\0\0\0\0WAVE', 'latin1'), Buffer.alloc(100, n)]);
+const upload = (title, n, store) => ({ clip: store.save(WAV(n), 'wav'), cover: null, title, artist: 'Someone', album: null, folder: null });
+const keyFor = (x) => crypto.createHash('sha256').update(x).digest('base64url');
+
+await test('the project’s old saves are added to the shared ones: once, nothing lost, the old folder untouched', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'earworm-saves-'));
+  const [from, to] = [path.join(dir, 'old'), path.join(dir, 'shared')];
+  const [oldClips, clips] = [createLocalStore(path.join(from, 'local')), createLocalStore(path.join(to, 'local'))];
+  // The source version knows three players, the exe one: each has its own host key.
+  const old = createRememberStore(path.join(from, 'remembered.json'));
+  for (const n of ['a', 'b', 'c']) old.set(old.idOf(keyFor(n)), 'name', n);
+  old.set(old.idOf(keyFor('a')), 'local', [upload('Old song', 1, oldClips)]);
+  old.flush();
+  const exe = createRememberStore(path.join(to, 'remembered.json'));
+  const login = { accessToken: 'x', refreshToken: 'secret', scope: '', expiresAt: 1 };
+  exe.remember(keyFor('z'), login, { name: 'Zoe' });
+  exe.set(exe.idOf(keyFor('z')), 'local', [upload('Exe song', 2, clips)]);
+  exe.flush();
+  fs.writeFileSync(path.join(from, 'heard.json'), JSON.stringify({ songs: [['first', 2], ['both', 1]] }));
+  fs.writeFileSync(path.join(to, 'heard.json'), JSON.stringify({ songs: [['both', 1], ['last', 1]] }));
+  fs.utimesSync(path.join(from, 'heard.json'), 1, 1);
+  const before = fs.readFileSync(path.join(from, 'remembered.json'), 'utf8');
+
+  assert.equal(bringSaves(from, to), true);
+  const now = createRememberStore(path.join(to, 'remembered.json'));
+  assert.equal(now.hostId, old.hostId, 'the host key that recognises more players');
+  assert.equal(now.find(keyFor('a')).local[0].title, 'Old song', 'recognised as before');
+  assert.equal(now.uploadsOf('Zoe').songs[0].title, 'Exe song', 'the others: by name');
+  assert.ok(!fs.readFileSync(path.join(to, 'remembered.json'), 'utf8').includes('secret'), 'a login nobody can use again isn’t kept');
+  for (const id of now.mediaInUse()) assert.ok(clips.has(id, 'wav'), 'every clip came along');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(to, 'heard.json'), 'utf8')).songs, [['first', 2], ['both', 2], ['last', 1]]);
+  assert.equal(fs.readFileSync(path.join(from, 'remembered.json'), 'utf8'), before);
+  assert.equal(fs.readdirSync(path.join(from, 'local')).length, 1, 'the old folder still has its clips');
+
+  now.forget(now.idOf(keyFor('b')));
+  now.flush();
+  assert.equal(bringSaves(from, to), false, 'once: someone forgotten since doesn’t come back');
+  assert.equal(createRememberStore(path.join(to, 'remembered.json')).find(keyFor('b')), null);
+  assert.equal(bringSaves(path.join(dir, 'nowhere'), to), false);
+  // Nothing in the shared folder yet, or an unreadable file: the good one is used.
+  assert.equal(mergeRemembered(null, { privateKey: 'k', people: { x: { name: 'x' } } }).people.x.name, 'x');
+  assert.deepEqual(mergeHeard(null, null), { songs: [], owed: [] });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await test('old clips no player has are deleted; those in use or recent stay', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'earworm-clean-'));
+  const store = createLocalStore(dir);
+  const [used, unused, recent, again] = [3, 4, 5, 6].map((n) => store.save(WAV(n), 'wav'));
+  const long = (Date.now() - 91 * 86_400_000) / 1000;
+  for (const id of [used, unused, again]) fs.utimesSync(store.pathOf(id, 'wav'), long, long);
+  fs.writeFileSync(path.join(dir, 'notes.txt'), 'not ours');
+  store.save(WAV(6), 'wav'); // uploaded again today
+  assert.equal(store.cleanUp(new Set([used])), 1);
+  assert.deepEqual([used, unused, recent, again].map((id) => store.has(id, 'wav')), [true, false, true, true]);
+  assert.ok(fs.existsSync(path.join(dir, 'notes.txt')), 'only clips and covers');
+  assert.equal(createLocalStore(path.join(dir, 'nowhere')).cleanUp(new Set()), 0);
+  const file = path.join(dir, 'broken.json');
+  fs.writeFileSync(file, '{ half a fi');
+  assert.equal(createRememberStore(file).readable, false, 'an unreadable players’ file: nothing may be deleted');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await test('bring back my songs: by name, on a browser that isn’t recognised', async () => {
+  const wav = async (c, n) => (await (await fetch(`http://127.0.0.1:${PORT}/api/local/file`, { method: 'POST', headers: { cookie: c.cookie, 'content-type': 'audio/wav' }, body: WAV(n) })).json()).id;
+  const known = async (c, key) => fetch(`http://127.0.0.1:${PORT}/api/remember`, { method: 'POST', headers: { cookie: c.cookie, 'content-type': 'application/json' }, body: JSON.stringify({ key }) });
+  const song = (title, clip) => ({ title, artist: 'Someone', clip });
+  const [first, second, other] = [await client(), await client(), await client()];
+  await known(first, keyFor('first browser'));
+  await emit(first, 'room:create', { name: 'Milo' });
+  assert.deepEqual(await emit(first, 'local:saved'), { ok: true, count: 0, lastUsed: null }, 'nothing yet');
+  await emit(first, 'local:add', { songs: [song('One', await wav(first, 11)), song('Two', await wav(first, 12))] });
+  assert.equal((await emit(first, 'local:saved')).count, 0, 'their own songs aren’t offered to them');
+
+  await known(second, keyFor('private window')); // the same person, not recognised
+  await emit(second, 'room:create', { name: ' milo ' });
+  await emit(second, 'local:add', { songs: [song('Two', await wav(second, 13))] }); // one of them added by hand, from another file
+  const offer = await emit(second, 'local:saved');
+  assert.equal(offer.count, 1, 'only what’s missing');
+  assert.ok(Date.now() - offer.lastUsed < 60_000);
+  assert.deepEqual(await emit(second, 'local:bring'), { ok: true, added: 1, total: 2 });
+  assert.equal((await emit(second, 'local:saved')).count, 0);
+  const me = (await until(second, (st) => st.players[0].local?.count === 2)).players[0];
+  assert.deepEqual(me.local.songs.map((x) => x.title).sort(), ['One', 'Two']);
+
+  await emit(other, 'room:create', { name: 'Someone else' });
+  assert.equal((await emit(other, 'local:saved')).count, 0, 'another name: nothing');
+  for (const c of [first, second, other]) c.sock.close();
 });
 
 await test('the backup link: visitors reach the game, and nobody can pass for the host through it', async () => {
@@ -3471,6 +3752,7 @@ await test('login state carries the host id and its signature of the game addres
 server3.kill();
 fs.rmSync(process.env.EARWORM_REMEMBER_FILE, { force: true });
 fs.rmSync(process.env.EARWORM_LOCAL_DIR, { recursive: true, force: true });
+fs.rmSync(process.env.EARWORM_SAVE_DIR, { recursive: true, force: true });
 console.log(failures ? `\n${failures} test(s) failed` : '\nall tests passed');
 if (failures) console.log(serverLog);
 process.exit(failures ? 1 : 0);

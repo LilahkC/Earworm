@@ -276,6 +276,10 @@ kbd { font-family: var(--body); font-size: .8rem; font-weight: 700; padding: 1px
 .seg button { border: 0; background: none; padding: 6px 12px; border-radius: 999px; cursor: pointer; font-weight: 700; color: var(--muted); transition: background .2s ease, color .2s ease; }
 .seg button.on { background: var(--lime); color: #140f1d; }
 .seg button:disabled { cursor: default; }
+/* players' names: as many as there are, on several lines if needed */
+.seg.names { flex-wrap: wrap; border-radius: 20px; }
+.seg.names button { max-width: 11em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings:not(.locked) .seg.names button:disabled { opacity: .45; }
 .rounds-pick { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .rounds-custom { width: 64px; padding: 7px 8px; text-align: center; font: inherit; font-weight: 700; color: var(--text); background: var(--bg-2); border: 1px solid var(--line); border-radius: 999px; -moz-appearance: textfield; }
 .rounds-custom::-webkit-inner-spin-button, .rounds-custom::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
@@ -490,6 +494,14 @@ body.has-actionbar #toast { bottom: 110px; }
 /* home */
 .home { min-height: calc(100vh - 140px); grid-template-columns: 1fr 460px; gap: 60px; }
 .hero h1 { font-size: clamp(2.6rem, 6vw, 4.4rem); line-height: .98; }
+/* the Spotify tab without a login */
+.link-steps { list-style: none; margin: 10px 0 12px; padding: 0; display: grid; gap: 8px; font-size: .95rem; }
+.link-steps li { display: flex; align-items: flex-start; gap: 10px; }
+.link-steps .step { flex: none; width: 24px; height: 24px; font-size: .8rem; }
+.link-state { padding: 10px 12px; gap: 8px; border-radius: 14px; background: rgba(255, 255, 255, .08); border: 1px solid var(--line); }
+.link-state .yes { color: var(--spotify); font-weight: 800; }
+.link-login { margin-top: 14px; padding-top: 14px; gap: 10px; border-top: 1px solid var(--line); }
+.link-login svg { width: 18px; height: 18px; }
 .hero-steps { list-style: none; padding: 0; margin: 28px 0 0; display: grid; gap: 12px; font-size: 1.1rem; }
 .hero-steps li { display: flex; align-items: center; gap: 12px; }
 .join-card { padding: 28px; }
@@ -628,6 +640,7 @@ body.has-actionbar #toast { bottom: 110px; }
 .row.wrap { flex-wrap: wrap; }
 .local-drop { padding: 12px; border: 1.5px dashed var(--line); border-radius: 14px; transition: border-color .15s ease, background .15s ease; }
 .local-drop.over { border-color: var(--lime); background: rgba(255, 255, 255, .06); }
+.local-saved { margin-top: 12px; padding: 10px 12px; gap: 8px; border-radius: 14px; background: rgba(255, 255, 255, .08); border: 1px solid var(--line); }
 .local-progress { margin-top: 12px; padding: 10px 12px; border-radius: 14px; background: rgba(255, 255, 255, .08); border: 1px solid var(--line); }
 .local-progress .spacer { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .local-progress .bar { height: 6px; border-radius: 999px; background: var(--surface); overflow: hidden; margin-top: 8px; }
